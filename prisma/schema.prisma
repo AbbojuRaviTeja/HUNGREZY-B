@@ -1,0 +1,162 @@
+// HUNGREZY data model.
+// CRUD goes through the Prisma client; PostGIS queries go through TypedSQL
+// files in prisma/sql (see src/restaurants and src/recommendations).
+
+generator client {
+  provider        = "prisma-client"
+  output          = "../src/generated/prisma"
+  moduleFormat    = "esm"
+  previewFeatures = ["typedSql"]
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Role {
+  USER
+  ADMIN
+}
+
+enum InteractionType {
+  IMPRESSION // a restaurant was shown (e.g. in a recommendation list)
+  VIEW // details page opened
+  CLICK // clicked from a list
+  SAVE
+  UNSAVE
+  DISMISS // "not interested"
+  REVIEW
+}
+
+model User {
+  id           String   @id @default(uuid()) @db.Uuid
+  email        String   @unique
+  passwordHash String
+  displayName  String
+  role         Role     @default(USER)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  preference    UserPreference?
+  refreshTokens RefreshToken[]
+  reviews       Review[]
+  saved         SavedRestaurant[]
+  interactions  Interaction[]
+}
+
+// Opaque refresh tokens, stored hashed. Each login starts a family; every
+// refresh rotates the token. Presenting a token that was already rotated means
+// it leaked, so the whole family is revoked (reuse detection).
+model RefreshToken {
+  id         String    @id @default(uuid()) @db.Uuid
+  userId     String    @db.Uuid
+  familyId   String    @db.Uuid
+  tokenHash  String    @unique
+  expiresAt  DateTime
+  revokedAt  DateTime?
+  rotatedAt  DateTime?
+  createdAt  DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([familyId])
+}
+
+// Onboarding answers. They feed the cold-start recommender until the user has
+// enough interactions of their own.
+model UserPreference {
+  userId        String   @id @db.Uuid
+  cuisines      String[]
+  priceLevels   Int[] // Yelp RestaurantsPriceRange2: 1..4
+  dietary       String[]
+  homeLatitude  Float?
+  homeLongitude Float?
+  maxDistanceKm Float    @default(10)
+  updatedAt     DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+}
+
+model Restaurant {
+  id             String   @id @default(uuid()) @db.Uuid
+  yelpBusinessId String?  @unique // join key with the ML models
+  name           String
+  address        String?
+  city           String
+  state          String
+  postalCode     String?
+  latitude       Float
+  longitude      Float
+  // Kept in sync with latitude/longitude by a trigger (see the first migration),
+  // so the Prisma client never has to write a PostGIS type.
+  location       Unsupported("geography(Point, 4326)")?
+  categories     String[]
+  priceLevel     Int?
+  attributes     Json?
+  hours          Json?
+  isOpen         Boolean  @default(true)
+  // Imported Yelp aggregates, kept apart from HUNGREZY's own reviews.
+  yelpStars       Float?
+  yelpReviewCount Int     @default(0)
+  // HUNGREZY's own reviews, maintained transactionally by ReviewsService.
+  ratingSum      Int      @default(0)
+  ratingCount    Int      @default(0)
+  createdAt      DateTime @default(now())
+  updatedAt      DateTime @updatedAt
+
+  reviews      Review[]
+  savedBy      SavedRestaurant[]
+  interactions Interaction[]
+
+  @@index([location], type: Gist)
+  @@index([city])
+  @@index([categories], type: Gin)
+}
+
+model Review {
+  id           String   @id @default(uuid()) @db.Uuid
+  userId       String   @db.Uuid
+  restaurantId String   @db.Uuid
+  rating       Int // 1..5, enforced by a CHECK constraint in the migration
+  text         String?
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  user       User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  restaurant Restaurant @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+
+  @@unique([userId, restaurantId])
+  @@index([restaurantId, createdAt])
+}
+
+model SavedRestaurant {
+  userId       String   @db.Uuid
+  restaurantId String   @db.Uuid
+  createdAt    DateTime @default(now())
+
+  user       User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  restaurant Restaurant @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+
+  @@id([userId, restaurantId])
+  @@index([userId, createdAt])
+}
+
+// Append-only implicit feedback. Absence of a row is NOT a negative signal;
+// only DISMISS is an explicit negative.
+model Interaction {
+  id           BigInt          @id @default(autoincrement())
+  userId       String          @db.Uuid
+  restaurantId String          @db.Uuid
+  type         InteractionType
+  // e.g. { "source": "recommendation", "rank": 3, "modelVersion": "hybrid-v1" }
+  context      Json?
+  createdAt    DateTime        @default(now())
+
+  user       User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  restaurant Restaurant @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+
+  @@index([userId, createdAt])
+  @@index([restaurantId])
+  @@index([type, createdAt])
+}

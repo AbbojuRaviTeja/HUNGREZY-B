@@ -1,0 +1,22 @@
+# Local infrastructure for HUNGREZY-B.
+# Port 5433 on the host, because a native PostgreSQL install usually owns 5432.
+services:
+  db:
+    image: postgis/postgis:17-3.5
+    container_name: hungrezy-db
+    environment:
+      POSTGRES_USER: hungrezy
+      POSTGRES_PASSWORD: hungrezy
+      POSTGRES_DB: hungrezy
+    ports:
+      - '5433:5432'
+    volumes:
+      - hungrezy-db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U hungrezy -d hungrezy']
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+volumes:
+  hungrezy-db-data:
