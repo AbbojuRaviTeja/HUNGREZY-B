@@ -24,7 +24,7 @@
     "db:migrate": "prisma migrate dev",
     "db:deploy": "prisma migrate deploy",
     "db:generate": "prisma generate --sql",
-    "import:yelp": "node dist/scripts/import-yelp.js",
+    "import:catalog": "node dist/scripts/import-catalog.js",
     "admin:promote": "node dist/scripts/promote-admin.js"
   },
   "dependencies": {

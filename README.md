@@ -37,12 +37,14 @@ npx prisma migrate deploy       # create the schema
 npx prisma generate --sql       # Prisma client + TypedSQL types (needs the DB running)
 ```
 
-Import restaurants (use the same filter as the ML pipeline):
+Import restaurants from the catalog the HUNGREZY-ML data pipeline writes, so the
+database holds exactly the restaurants the models know (`yelpBusinessId` is the join key):
 
 ```bash
 npm run build
-node dist/scripts/import-yelp.js --file <yelp_academic_dataset_business.json> --state PA --min-reviews 5
-node dist/scripts/promote-admin.js you@example.com   # first admin
+npm run import:catalog -- --file <HUNGREZY_DATA_DIR>/processed/restaurants_catalog.jsonl
+npm run import:catalog -- --file <...> --state PA --city Philadelphia   # one metro only
+npm run admin:promote -- you@example.com   # first admin
 ```
 
 ## Run
