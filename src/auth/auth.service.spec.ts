@@ -100,11 +100,17 @@ describe('AuthService', () => {
     prisma.user.findUnique.mockResolvedValue(null);
     const unknown = await service
       .login({ email: 'x@y.test', password: 'p' })
-      .then(() => new Error("expected rejection"), (e: Error) => e);
+      .then(
+        () => new Error('expected rejection'),
+        (e: Error) => e,
+      );
     prisma.user.findUnique.mockResolvedValue(user);
     const wrong = await service
       .login({ email: user.email, password: 'p' })
-      .then(() => new Error("expected rejection"), (e: Error) => e);
+      .then(
+        () => new Error('expected rejection'),
+        (e: Error) => e,
+      );
 
     expect(unknown).toBeInstanceOf(UnauthorizedException);
     expect(wrong).toBeInstanceOf(UnauthorizedException);
