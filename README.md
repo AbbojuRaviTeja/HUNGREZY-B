@@ -47,6 +47,17 @@ npm run import:catalog -- --file <...> --state PA --city Philadelphia   # one me
 npm run admin:promote -- you@example.com   # first admin
 ```
 
+Send app activity back to the ML side for retraining. Views, clicks, saves, unsaves,
+dismissals and impressions are exported as JSON Lines. Restaurants without a
+`yelpBusinessId` are skipped, because the models don't know them. Pass the printed
+`last_id` as `--after-id` next time for an incremental export:
+
+```bash
+npm run export:interactions -- --out <HUNGREZY_DATA_DIR>/app/interactions.jsonl
+# then, in HUNGREZY-ML:
+uv run python -m hungrezy_ml.data.app_events <HUNGREZY_DATA_DIR>/app/interactions.jsonl
+```
+
 ## Run
 
 ```bash

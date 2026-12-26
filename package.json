@@ -25,6 +25,7 @@
     "db:deploy": "prisma migrate deploy",
     "db:generate": "prisma generate --sql",
     "import:catalog": "node dist/scripts/import-catalog.js",
+    "export:interactions": "node dist/scripts/export-interactions.js",
     "admin:promote": "node dist/scripts/promote-admin.js"
   },
   "dependencies": {
