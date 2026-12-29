@@ -12,7 +12,7 @@ import {
 } from '../restaurants/restaurants.service.js';
 import { haversineMeters } from './geo.js';
 import { MlClient, MlUnavailableError } from './ml.client.js';
-import type { MlRecommendResponse } from './ml.contract.js';
+import type { MlContext, MlRecommendResponse } from './ml.contract.js';
 import { PopularityService } from './popularity.service.js';
 import type { FeedQuery } from './recommendations.schemas.js';
 
@@ -41,6 +41,28 @@ interface Candidate {
 // Ask the model for more than we need: some results get filtered out here
 // (closed, too far, wrong cuisine, already reviewed or dismissed).
 const OVERFETCH = 3;
+
+/**
+ * Where and when the user is asking, for the model: location and radius pull
+ * nearby places up (and the radius keeps far ones out), the local hour favours
+ * places busy at that time, and diversity varies the list. Undefined when
+ * there is nothing to send, which the ML service treats as "no context".
+ */
+function mlContext(
+  near: { lat: number; lng: number; radiusMeters: number } | undefined,
+  query: FeedQuery,
+): MlContext | undefined {
+  const context: MlContext = {
+    ...(near && {
+      latitude: near.lat,
+      longitude: near.lng,
+      radius_km: near.radiusMeters / 1000,
+    }),
+    ...(query.hour !== undefined && { hour: query.hour }),
+    ...(query.diversity !== undefined && { diversity: query.diversity }),
+  };
+  return Object.keys(context).length > 0 ? context : undefined;
+}
 
 /**
  * The pipeline: ML candidates -> business filters -> top-up from popularity.
@@ -89,6 +111,7 @@ export class RecommendationsService {
             })),
         },
         exclude_business_ids: excludedYelpIds,
+        context: mlContext(near, query),
       });
     } catch (error) {
       if (!(error instanceof MlUnavailableError)) throw error;

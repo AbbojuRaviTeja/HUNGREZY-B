@@ -7,6 +7,10 @@ export const feedQuerySchema = z
     lat: z.coerce.number().min(-90).max(90).optional(),
     lng: z.coerce.number().min(-180).max(180).optional(),
     radiusKm: z.coerce.number().positive().max(50).optional(),
+    // The user's local hour (0-23): the server's clock is in the wrong timezone.
+    hour: z.coerce.number().int().min(0).max(23).optional(),
+    // 0 = most relevant first, 1 = as varied as possible.
+    diversity: z.coerce.number().min(0).max(1).optional(),
   })
   .refine((v) => (v.lat === undefined) === (v.lng === undefined), {
     message: 'lat and lng must be given together',

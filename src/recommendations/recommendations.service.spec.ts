@@ -167,6 +167,30 @@ describe('RecommendationsService.feed', () => {
     );
   });
 
+  it('sends location, radius, local hour and diversity as context', async () => {
+    const recommend = vi
+      .fn()
+      .mockResolvedValue({ model_version: 'hybrid-v1', items: [] });
+    const { service } = setup({ recommend });
+
+    await service.feed('user-1', { k: 1, hour: 20, diversity: 0.4 });
+    // No location in the query: the home location and preferred radius are used.
+    expect(recommend.mock.calls[0][0].context).toEqual({
+      latitude: 39.9526,
+      longitude: -75.1652,
+      radius_km: 5,
+      hour: 20,
+      diversity: 0.4,
+    });
+
+    await service.feed('user-1', { k: 1, lat: 40.0, lng: -75.0, radiusKm: 2 });
+    expect(recommend.mock.calls[1][0].context).toEqual({
+      latitude: 40.0,
+      longitude: -75.0,
+      radius_km: 2,
+    });
+  });
+
   it('serves popularity when the ML service is down', async () => {
     const recommend = vi
       .fn()

@@ -9,6 +9,12 @@ import { z } from 'zod';
  * (onboarding preferences + recent interactions), which is how cold start is
  * handled.
  *
+ * The optional `context` carries where and when the user is asking: the
+ * location drives geographic candidates and distance decay, radius_km is a
+ * hard filter, hour (the user's local hour) feeds time-of-day relevance and
+ * diversity (0..1) trades relevance for variety in the list. Location is
+ * optional so hour and diversity can be sent without one.
+ *
  * POST {ML_SERVICE_URL}/v1/recommendations      body: MlRecommendRequest
  * GET  {ML_SERVICE_URL}/v1/restaurants/{business_id}/similar?k=20
  * GET  {ML_SERVICE_URL}/health
@@ -21,6 +27,22 @@ export const mlInteractionSchema = z.object({
   timestamp: z.string(),
 });
 
+export const mlContextSchema = z
+  .object({
+    latitude: z.number().min(-90).max(90).optional(),
+    longitude: z.number().min(-180).max(180).optional(),
+    radius_km: z.number().positive().max(500).optional(),
+    hour: z.number().int().min(0).max(23).optional(),
+    diversity: z.number().min(0).max(1).optional(),
+  })
+  .refine((v) => (v.latitude === undefined) === (v.longitude === undefined), {
+    message: 'latitude and longitude must be given together',
+  })
+  .refine((v) => v.radius_km === undefined || v.latitude !== undefined, {
+    message: 'radius_km needs a location',
+  });
+export type MlContext = z.infer<typeof mlContextSchema>;
+
 export const mlRecommendRequestSchema = z.object({
   user_id: z.string(),
   k: z.number().int().positive(),
@@ -31,6 +53,7 @@ export const mlRecommendRequestSchema = z.object({
     interactions: z.array(mlInteractionSchema),
   }),
   exclude_business_ids: z.array(z.string()),
+  context: mlContextSchema.optional(),
 });
 export type MlRecommendRequest = z.infer<typeof mlRecommendRequestSchema>;
 
