@@ -12,12 +12,15 @@ falls back to popularity ranking.
 - **[docs/database.md](docs/database.md):** ER diagram, keys and constraints,
   normalization, transactions, indexes with measured query plans, pagination, soft delete,
   geo queries, interaction and recommendation tracking, and privacy.
+- **[docs/integration.md](docs/integration.md):** how the API and the ML service work
+  together (contracts, auth, timeouts, retries, caching, failure handling), the Docker
+  Compose platform, CI, and the verified integration report.
 
 ## Architecture
 
 ```
 client ──► HUNGREZY-B (NestJS, :3000) ──► PostgreSQL + PostGIS (:5433)
-                    ├──► Redis (:6379, optional response cache)
+                    ├──► Redis (:6379, optional shared cache, fail-open)
                     │
                     └──► HUNGREZY-ML (FastAPI, :8000)   POST /v1/recommendations
                                                          GET  /v1/restaurants/{id}/similar
@@ -86,12 +89,34 @@ uv run python -m hungrezy_ml.data.app_events <HUNGREZY_DATA_DIR>/app/interaction
 npm run start:dev     # http://localhost:3000, Swagger UI at /docs
 ```
 
+### The whole platform with Docker Compose
+
+`docker-compose.platform.yml` runs PostGIS, Redis, the migrations, the ML service (built
+from `../HUNGREZY-ML`) and this API, each with a health check. Secrets come from a
+git-ignored env file, and model bundles from a read-only mount. Neither is ever baked into
+an image.
+
+```bash
+cp .env.platform.example .env.platform      # fill in the secrets and HUNGREZY_MODELS_DIR
+# synthetic promoted bundle for a local stack (in HUNGREZY-ML):
+#   uv run python scripts/integration_bundle.py <HUNGREZY_MODELS_DIR>
+# BUILDX_BAKE_ENTITLEMENTS_FS=0 lets Compose's builder (Bake) read ../HUNGREZY-ML,
+# which is outside this project directory
+BUILDX_BAKE_ENTITLEMENTS_FS=0 docker compose -f docker-compose.platform.yml --env-file .env.platform up -d --build --wait
+node scripts/platform-smoke.mjs full       # end-to-end check over HTTP
+```
+
+The API is at http://localhost:3000. The ML service is reachable only from the internal
+network (and from 127.0.0.1:8001, for debugging).
+
 ## Tests
 
 ```bash
 npm test              # unit tests
-npm run test:e2e      # API journey + repository/schema tests against a separate
-                      # hungrezy_test database (created automatically)
+npm run test:e2e      # API journey, repository/schema tests, workflow edge cases and
+                      # DB-down / Redis-down behaviour, against a separate hungrezy_test
+                      # database (created automatically)
+REDIS_TEST_URL=redis://localhost:6379/15 npm run test:e2e   # + shared real Redis
 npm run db:verify     # fresh-database migration check
 npm run lint
 ```
@@ -101,7 +126,8 @@ Cross-service integration test (the real ML service over HTTP):
 ```bash
 # in HUNGREZY-ML
 uv run python scripts/integration_bundle.py ./models-integration
-HUNGREZY_MODEL_DIR=./models-integration uv run uvicorn hungrezy_ml.service.app:app --port 8000
+HUNGREZY_ENV=production HUNGREZY_SERVICE_TOKEN=<token> HUNGREZY_MODEL_DIR=./models-integration \
+  uv run uvicorn hungrezy_ml.service.app:app --port 8000
 # here
-ML_INTEGRATION_URL=http://127.0.0.1:8000 npm run test:e2e
+ML_INTEGRATION_URL=http://127.0.0.1:8000 ML_SERVICE_TOKEN=<token> npm run test:e2e
 ```

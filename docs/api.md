@@ -148,7 +148,8 @@ filled the slot itself.
 | GET | `/analytics/recommendations/ctr?days=30` | Per list kind and model version: served, exposed, clicks, and CTR (clicks / exposed) |
 | GET | `/admin/users?q=` | Keyset pages; search by email or display name |
 | PATCH | `/admin/users/:id/role` | |
-| GET | `/admin/ml/health` | Proxies the ML service's readiness |
+| GET | `/admin/ml/health` | Proxies the ML service's readiness, with the client's circuit state |
+| POST | `/admin/cache/recommendations/invalidate` | Drops every cached ML ranking (204), e.g. after a manual model rollback |
 | GET | `/admin/model-versions` | Each model version seen, with first and last seen times |
 
 ## Engineering
@@ -177,19 +178,43 @@ object. Failures return
 - The request id is also forwarded to the ML service, so one id follows a request across
   both services.
 
-**Exception filter.** `AllExceptionsFilter` gives every error the same JSON shape and maps
-Prisma errors:
+**Errors.** `AllExceptionsFilter` gives every error one JSON shape:
 
-| Prisma error | Meaning | HTTP |
+```json
+{ "statusCode": 503, "code": "database_unavailable", "error": "SERVICE_UNAVAILABLE",
+  "message": "Database unavailable, try again shortly", "requestId": "…", "path": "/api/v1/…" }
+```
+
+- `code` is stable and machine-readable: `validation_failed` (with `details`),
+  `unauthorized`, `forbidden`, `not_found`, `conflict`, `rate_limited`,
+  `database_unavailable`, `internal_error`, ...
+- `requestId` is the `X-Request-ID` of the request, for support and log search.
+- Prisma errors are mapped:
+
+| Error | Meaning | HTTP |
 |---|---|---|
 | P2002 | unique violation | 409 |
 | P2025 | not found | 404 |
 | P2003 | foreign key violation | 400 |
+| P1001, P1002, P1008, P1017, connection refused/reset/timeout, initialization error | database unreachable | 503 `database_unavailable` + `Retry-After: 5` |
 
 Unexpected errors return 500 without internals; the stack is logged with the request id.
+The access log records the status the client actually received.
+
+**Health.**
+
+- `GET /health/live` is liveness. The process is up, with no dependency checks, so a
+  database outage never causes a restart loop.
+- `GET /health/ready` is readiness. The database is required (503 when it is down).
+  - The cache and the ML service are optional. They always report `up` with
+    `degraded: true|false`, because the API keeps answering without them (cache misses,
+    popularity fallback).
+  - `ml` also reports the circuit state and the served model version.
 
 **Configuration.** `@nestjs/config` with a Zod schema (`src/config/env.ts`): the app refuses
-to start with a missing or invalid variable. See `.env.example`.
+to start with a missing or invalid variable. See `.env.example`. With
+`NODE_ENV=production`, `ML_SERVICE_TOKEN` is required (the ML service refuses
+unauthenticated calls in production).
 
 **Rate limiting** (`@nestjs/throttler`):
 
@@ -203,39 +228,98 @@ to start with a missing or invalid variable. See `.env.example`.
 The counters live in memory, so each instance limits on its own. A multi-instance
 deployment would need a shared (Redis) throttler storage.
 
-**Caching** (`@nestjs/cache-manager`, cache-aside). Redis is used when `REDIS_URL` is set
-(keys under `hungrezy::`); otherwise there is an in-process store. Only read-heavy data
-that is the same for everyone is cached:
+**Caching** (`src/cache/app-cache.service.ts`, over `@nestjs/cache-manager`). Redis when
+`REDIS_URL` is set (shared by every instance), otherwise in-process memory.
+
+- **Fail-open.** Every cache call is bounded by `CACHE_OP_TIMEOUT_MS` (150). An error or a
+  timeout counts as a miss (reads) or is skipped (writes), so a slow or dead Redis costs at
+  most that bound per call, never a failed request. Errors are logged at most every 30 s.
+- **Versioned keys.** Every key starts with the schema version (`v2:`). A release that
+  changes what a value means bumps it, so old entries are simply never read again.
+- **Generations.** A key may embed the current generation of a scope. `bump(scope)` writes
+  a new random generation, which invalidates every key built on the old one at once, with
+  no key scans:
+  - `recs:user:<id>`: one user's rankings;
+  - `recs:all`: every ranking;
+  - `catalog`: popularity pools.
 
 | Key | TTL | Invalidated by |
 |---|---|---|
-| `taxonomy:category`, `taxonomy:cuisine` | 1 h | Admin create/delete; restaurant create, update, deactivate, restore |
-| `restaurant:<id>` (details) | `CACHE_TTL_SECONDS` (300) | Update, deactivate, restore; review and rating writes |
-| `ml:similar:<id>:<k>` | 10 min | Expiry. The list depends only on the model; filtering for the caller happens after the cache |
+| `v2:taxonomy:category`, `v2:taxonomy:cuisine` | 1 h | Admin create/delete; restaurant create, update, deactivate, restore |
+| `v2:restaurant:<id>` (details) | `CACHE_TTL_SECONDS` (300) | Update, deactivate, restore; review and rating writes |
+| `v2:ml-rank:<recs:all gen>:<user gen>:<hash of the ML request>` | `REC_CACHE_TTL_SECONDS` (120) | See below |
+| `v2:pop:<catalog gen>:<cuisines, place, pool size>` | `POPULARITY_CACHE_TTL_SECONDS` (300) | Any restaurant write bumps `catalog` |
+| `v2:ml-similar:<recs:all gen>:<yelp id>:<k>` | 10 min | `recs:all` |
 
-The personalized feed is **not** cached: it depends on the user's latest interactions, so a
-cached feed would keep showing a place the user just dismissed.
+**Recommendation freshness.** Only the ML service's *ranking* is cached, never the final
+list:
+
+- The key hashes the exact request sent to the ML service: preferences, the recent
+  interactions in the profile, exclusions, location, hour and diversity. Any of these
+  changing makes a new key, so a new event is never answered from an older ranking.
+- Significant changes also bump the user's generation explicitly: replacing preferences,
+  and recommendation feedback.
+- A model version different from the last one seen bumps `recs:all`, so a deployment or a
+  rollback never serves rankings from the previous model. Admins can bump it by hand.
+- Business rules (open, deactivated, radius, dismissed or reviewed, explicit filters) are
+  applied to the cached ranking on every request, against live data.
+- Fallback lists are never cached: once the ML service is back, the next request uses it.
+
+Popularity pools are shared by everyone with the same (cuisines, place). Each caller's
+exclusions are removed in memory, and the database is queried directly when they would
+leave a pool short.
 
 **Transactions.** Every multi-step write is one `prisma.$transaction`; `docs/database.md`
 lists them.
 
 **ML client** (`src/recommendations/ml.client.ts`, contract in `ml.contract.ts`):
 
-- Each call has a hard timeout (`ML_TIMEOUT_MS`), and a bearer token is sent when
-  `ML_SERVICE_TOKEN` is set.
-- Responses are validated against the Zod contract.
-- A timeout, connection error, 5xx or invalid response raises `MlUnavailableError`, and the
-  feed falls back to popularity ranking. A programming error is not hidden behind the
-  fallback.
-- The backend sends a *profile* (preferences plus recent interactions), not a user id,
-  because app users aren't Yelp users.
-- It only applies live business rules: open, not deactivated, within the radius, not
-  dismissed or reviewed.
+- **Auth and correlation.** The bearer token is sent when `ML_SERVICE_TOKEN` is set (the
+  ML service requires it in production). The `X-Request-ID` is forwarded, so one id spans
+  both services' logs.
+- **Deadline.** `ML_TIMEOUT_MS` (800) bounds the whole call, retries included.
+- **Retries.** `ML_RETRIES` (1), with jittered backoff, only for transient failures:
+  connection errors, 502, 504, and 503 other than `model_unavailable`.
+  - Never retried: timeouts (the deadline is spent), 4xx, invalid responses, and "no model
+    loaded" (a retry cannot help).
+  - The ML endpoints are pure functions of the request (they write nothing), so a retry is
+    safe. Each POST still carries one `Idempotency-Key` for all its attempts.
+- **Circuit breaker.** After `ML_CIRCUIT_FAILURES` (5) consecutive failures, calls fail
+  fast for `ML_CIRCUIT_RESET_MS` (15 s). Then one trial call is let through (half-open).
+  While the circuit is open, the feed does not wait on a dead service.
+- **Structured errors.** The ML error envelope (`{error: {code, message, request_id}}`) is
+  parsed into `MlUnavailableError(kind, code, status)`.
+- **Fallback.** Any of these failures yields the popularity fallback. A programming error
+  is not hidden behind it.
+- **Responses** are validated against the Zod contract.
+- **Profile, not id.** The backend sends a *profile* (preferences plus recent
+  interactions), not a user id, because app users aren't Yelp users.
+
+**Recommendation workflow** (`RecommendationsService.feed`):
+
+1. Authenticate.
+2. Load the preferences, recent interactions and exclusions.
+3. Validate the location and filters.
+4. Get candidates from the ML service, which retrieves and ranks them (or uses the cached
+   ranking).
+5. Apply the eligibility rules against live rows: open, not deactivated, in radius, not
+   dismissed or reviewed, the explicit category.
+6. Top up from popularity:
+   - an explicit category stays a hard filter here too;
+   - preferred cuisines are soft (preferred first, then everything).
+7. Log the list, with each item's position, source and score.
+8. Return it.
+
+Exposure is recorded later, when the client sends an `IMPRESSION` for a shown item. A
+generated list is not an exposure. Interactions are deduplicated by `clientEventId`.
 
 ## Tests
 
 | Command | Covers |
 |---|---|
-| `npm test` | Unit tests: services with mocked repositories, schemas, the logging interceptor, guards, seed data, the cursor and export helpers |
-| `npm run test:e2e` | `test/app.e2e-spec.ts` (the user journey over HTTP against a real PostGIS database) and `test/repositories.e2e-spec.ts` (repositories and schema rules). `test/ml-integration.e2e-spec.ts` runs against a real ML service when `ML_INTEGRATION_URL` is set |
+| `npm test` | Unit tests: services with mocked repositories, the ML client (retries, deadline, circuit, idempotency key, error codes), the fail-open cache, the error filter, schemas, guards, seed data, cursors and export helpers |
+| `npm run test:e2e` | Real PostGIS: the user journey over HTTP (`app`), repositories and schema rules, workflow edge cases (`recommendation-scenarios`), database down (`database-down`), Redis down (`redis-down`) |
+| `REDIS_TEST_URL=redis://localhost:6379/15 npm run test:e2e` | Adds `redis`: two API instances sharing a real Redis, cross-instance invalidation, generation bumps |
+| `ML_INTEGRATION_URL=http://127.0.0.1:8001 ML_SERVICE_TOKEN=… npm run test:e2e` | Adds `ml-integration`: the API against the real ML service with the synthetic integration bundle |
+| `node scripts/platform-smoke.mjs full\|ml-down\|redis-down\|db-down` | The composed platform over HTTP, and the failure drills (see `docs/integration.md`) |
 | `npm run db:verify` | Migrations build the schema from an empty database, with no drift |
