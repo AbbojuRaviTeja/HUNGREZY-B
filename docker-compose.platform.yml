@@ -1,0 +1,108 @@
+# The whole HUNGREZY backend platform: PostGIS, Redis, migrations, the FastAPI
+# ML service (HUNGREZY-ML) and this NestJS API.
+#
+#   cp .env.platform.example .env.platform    # then fill in the secrets
+#   BUILDX_BAKE_ENTITLEMENTS_FS=0 docker compose -f docker-compose.platform.yml --env-file .env.platform up -d --build
+#   (Compose builds through Bake, which otherwise refuses the ../HUNGREZY-ML context)
+#
+# Only the API is published (port 3000). PostgreSQL, Redis and the ML service
+# are reachable on the internal network only; the ML service is also bound to
+# 127.0.0.1:8001 on the host for local debugging. Images hold no secrets, data
+# or model files: secrets come from the env file, models from a read-only mount.
+# (docker-compose.yml stays the minimal local dev stack: PostGIS + Redis.)
+name: hungrezy-platform
+
+x-required: &required
+  JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?set JWT_ACCESS_SECRET in .env.platform}
+  ML_SERVICE_TOKEN: ${ML_SERVICE_TOKEN:?set ML_SERVICE_TOKEN in .env.platform}
+
+services:
+  db:
+    image: postgis/postgis:17-3.5
+    command: ['postgres', '-c', 'config_file=/etc/postgresql/postgresql.conf']
+    environment:
+      POSTGRES_USER: hungrezy
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env.platform}
+      POSTGRES_DB: hungrezy
+    volumes:
+      - db-data:/var/lib/postgresql/data
+      - ./deploy/postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U hungrezy -d hungrezy']
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  redis:
+    image: redis:7.4-alpine
+    command:
+      - sh
+      - -c
+      - exec redis-server /usr/local/etc/redis/redis.conf --requirepass "$$REDIS_PASSWORD"
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set REDIS_PASSWORD in .env.platform}
+    volumes:
+      - ./deploy/redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
+    healthcheck:
+      test: ['CMD-SHELL', 'redis-cli -a "$$REDIS_PASSWORD" --no-auth-warning ping | grep -q PONG']
+      interval: 5s
+      timeout: 3s
+      retries: 30
+    restart: unless-stopped
+
+  # One-shot: applies pending migrations, then exits. The API waits for it.
+  migrate:
+    build: { context: ., target: migrate }
+    image: hungrezy-backend-migrate:${HUNGREZY_TAG:-dev}
+    environment:
+      DATABASE_URL: postgresql://hungrezy:${POSTGRES_PASSWORD}@db:5432/hungrezy?schema=public
+    depends_on:
+      db: { condition: service_healthy }
+    restart: 'no'
+
+  ml:
+    build: { context: '${HUNGREZY_ML_DIR:-../HUNGREZY-ML}' }
+    image: hungrezy-ml:${HUNGREZY_TAG:-dev}
+    environment:
+      HUNGREZY_ENV: production
+      HUNGREZY_SERVICE_TOKEN: ${ML_SERVICE_TOKEN}
+      HUNGREZY_MODEL_DIR: /models
+      HUNGREZY_MODEL_VERSION: ${HUNGREZY_MODEL_VERSION:-}
+      # One authenticated caller (the API) carries every user's traffic.
+      HUNGREZY_RATE_LIMIT_PER_MIN: ${HUNGREZY_RATE_LIMIT_PER_MIN:-6000}
+      HUNGREZY_REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/1
+    volumes:
+      - ${HUNGREZY_MODELS_DIR:?set HUNGREZY_MODELS_DIR to a directory of promoted model bundles}:/models:ro
+    ports:
+      - '127.0.0.1:${ML_HOST_PORT:-8001}:8000'
+    depends_on:
+      redis: { condition: service_healthy }
+    restart: unless-stopped
+
+  backend:
+    build: { context: ., target: runtime }
+    image: hungrezy-backend:${HUNGREZY_TAG:-dev}
+    environment:
+      <<: *required
+      NODE_ENV: production
+      PORT: 3000
+      DATABASE_URL: postgresql://hungrezy:${POSTGRES_PASSWORD}@db:5432/hungrezy?schema=public
+      REDIS_URL: redis://:${REDIS_PASSWORD}@redis:6379/0
+      ML_SERVICE_URL: http://ml:8000
+      ML_TIMEOUT_MS: ${ML_TIMEOUT_MS:-800}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
+      OBSERVE_APP_KEY: ${OBSERVE_APP_KEY:-}
+      OBSERVE_APP_SECRET: ${OBSERVE_APP_SECRET:-}
+    ports:
+      - '${API_HOST_PORT:-3000}:3000'
+    depends_on:
+      db: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      migrate: { condition: service_completed_successfully }
+      # Started, not healthy: the API serves popularity fallback while ML is down.
+      ml: { condition: service_started }
+    restart: unless-stopped
+
+volumes:
+  db-data:

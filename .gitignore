@@ -4,6 +4,7 @@ coverage/
 .env
 .env.*
 !.env.example
+!.env.platform.example
 src/generated/
 data/
 *.log

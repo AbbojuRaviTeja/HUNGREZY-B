@@ -1,4 +1,5 @@
-# Local infrastructure for HUNGREZY-B.
+# Local development infrastructure for HUNGREZY-B (PostGIS + Redis).
+# The full platform (API + ML service + migrations) is docker-compose.platform.yml.
 # Port 5433 on the host, because a native PostgreSQL install usually owns 5432.
 services:
   db:
@@ -21,7 +22,9 @@ services:
   redis:
     image: redis:7.4-alpine
     container_name: hungrezy-redis
-    command: ['redis-server', '--maxmemory', '256mb', '--maxmemory-policy', 'allkeys-lru']
+    command: ['redis-server', '/usr/local/etc/redis/redis.conf']
+    volumes:
+      - ./deploy/redis/redis.conf:/usr/local/etc/redis/redis.conf:ro
     ports:
       - '6379:6379'
     healthcheck:

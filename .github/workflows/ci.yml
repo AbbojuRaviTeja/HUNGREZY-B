@@ -1,0 +1,180 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  DATABASE_URL: postgresql://hungrezy:hungrezy@localhost:5433/hungrezy?schema=public
+  JWT_ACCESS_SECRET: ci-only-secret-ci-only-secret-ci-only-0
+  NODE_ENV: test
+
+jobs:
+  # Lint, types, unit tests and build. TypedSQL (prisma generate --sql) checks
+  # every SQL file against a migrated database, so even this job needs PostGIS.
+  check:
+    runs-on: ubuntu-latest
+    services:
+      db:
+        image: postgis/postgis:17-3.5
+        env: { POSTGRES_USER: hungrezy, POSTGRES_PASSWORD: hungrezy, POSTGRES_DB: hungrezy }
+        ports: ['5433:5432']
+        options: --health-cmd "pg_isready -U hungrezy" --health-interval 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm }
+      - run: npm ci
+      - run: npx prisma migrate deploy
+      - run: npx prisma generate --sql
+      - name: Lint and format
+        run: |
+          npm run lint
+          npx prettier --check src test
+      - name: Type check
+        run: npx tsc --noEmit
+      - name: Unit tests
+        run: npm test
+      - name: Migrations rebuild the schema from nothing (no drift)
+        run: npm run db:verify
+      - run: npm run build
+
+  # Integration and e2e: real PostGIS, real Redis (two API instances sharing it).
+  e2e:
+    runs-on: ubuntu-latest
+    needs: check
+    services:
+      db:
+        image: postgis/postgis:17-3.5
+        env: { POSTGRES_USER: hungrezy, POSTGRES_PASSWORD: hungrezy, POSTGRES_DB: hungrezy }
+        ports: ['5433:5432']
+        options: --health-cmd "pg_isready -U hungrezy" --health-interval 5s --health-retries 20
+      redis:
+        image: redis:7.4-alpine
+        ports: ['6379:6379']
+        options: --health-cmd "redis-cli ping" --health-interval 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm }
+      - run: npm ci
+      - run: npx prisma migrate deploy
+      - run: npx prisma generate --sql
+      - name: E2E (DB down, Redis down, shared Redis, workflow scenarios)
+        run: npm run test:e2e
+        env:
+          REDIS_TEST_URL: redis://localhost:6379/15
+
+  # The whole platform from Docker images: PostGIS, Redis, migrations, the ML
+  # service (built from HUNGREZY-ML with a synthetic promoted bundle) and the
+  # API, then the smoke flow and failure drills over HTTP.
+  platform:
+    runs-on: ubuntu-latest
+    needs: check
+    services:
+      # For the ml-integration e2e suite, which runs its own API process.
+      db:
+        image: postgis/postgis:17-3.5
+        env: { POSTGRES_USER: hungrezy, POSTGRES_PASSWORD: hungrezy, POSTGRES_DB: hungrezy }
+        ports: ['5433:5432']
+        options: --health-cmd "pg_isready -U hungrezy" --health-interval 5s --health-retries 20
+    env:
+      # Compose builds through Bake, which refuses to read a build context outside
+      # the project directory (the ML checkout) unless this check is turned off.
+      BUILDX_BAKE_ENTITLEMENTS_FS: '0'
+      HUNGREZY_ML_DIR: ${{ github.workspace }}/ml
+      HUNGREZY_MODELS_DIR: ${{ github.workspace }}/models
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ github.repository_owner }}/HUNGREZY-ML
+          path: ml
+      - uses: astral-sh/setup-uv@v6
+        with: { version: "0.14.0", enable-cache: true, cache-dependency-glob: ml/uv.lock }
+      - uses: actions/setup-node@v4
+        with: { node-version: 24, cache: npm }
+      - name: Synthetic promoted model bundle
+        working-directory: ml
+        run: |
+          uv sync --frozen
+          uv run python scripts/integration_bundle.py "$HUNGREZY_MODELS_DIR"
+          chmod -R a+rX "$HUNGREZY_MODELS_DIR"
+      - name: Platform env file (throwaway secrets)
+        run: |
+          gen() { openssl rand -hex 24; }
+          {
+            echo "POSTGRES_PASSWORD=$(gen)"
+            echo "REDIS_PASSWORD=$(gen)"
+            echo "JWT_ACCESS_SECRET=$(gen)"
+            echo "ML_SERVICE_TOKEN=$(gen)"
+            echo "HUNGREZY_MODELS_DIR=$HUNGREZY_MODELS_DIR"
+            echo "HUNGREZY_ML_DIR=$HUNGREZY_ML_DIR"
+          } > .env.platform
+      - name: Build images and start the platform
+        run: docker compose -f docker-compose.platform.yml --env-file .env.platform up -d --build --wait --wait-timeout 300
+      - name: Smoke test (full workflow)
+        run: node scripts/platform-smoke.mjs full
+      - name: Drill - ML service down
+        run: |
+          docker compose -f docker-compose.platform.yml --env-file .env.platform stop ml
+          node scripts/platform-smoke.mjs ml-down
+          docker compose -f docker-compose.platform.yml --env-file .env.platform start ml
+          node scripts/platform-smoke.mjs wait-healthy
+      - name: Drill - Redis down
+        run: |
+          docker compose -f docker-compose.platform.yml --env-file .env.platform stop redis
+          node scripts/platform-smoke.mjs redis-down
+          docker compose -f docker-compose.platform.yml --env-file .env.platform start redis
+          node scripts/platform-smoke.mjs wait-healthy
+      - name: Drill - database down
+        run: |
+          docker compose -f docker-compose.platform.yml --env-file .env.platform stop db
+          node scripts/platform-smoke.mjs db-down
+          docker compose -f docker-compose.platform.yml --env-file .env.platform start db
+          node scripts/platform-smoke.mjs wait-healthy
+      - name: Smoke test after the drills
+        run: node scripts/platform-smoke.mjs full
+      - name: Backend <-> ML integration suite against the composed ML service
+        run: |
+          npm ci
+          npx prisma migrate deploy && npx prisma generate --sql
+          set -a; . ./.env.platform; set +a
+          ML_INTEGRATION_URL=http://127.0.0.1:8001 DATABASE_URL="$DATABASE_URL_TEST" \
+            npx vitest run --config ./vitest.config.e2e.ts test/ml-integration.e2e-spec.ts
+        env:
+          DATABASE_URL_TEST: postgresql://hungrezy:hungrezy@localhost:5433/hungrezy?schema=public
+      - name: Logs
+        if: always()
+        run: docker compose -f docker-compose.platform.yml --env-file .env.platform logs --no-color --tail 200
+
+  # Versioned images, on version tags only: ghcr.io/<owner>/hungrezy-backend:<tag>
+  # (and -migrate). The ML image is published from HUNGREZY-ML.
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    needs: [e2e, platform]
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push
+        run: |
+          owner=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          for target in runtime migrate; do
+            name=hungrezy-backend; [ $target = migrate ] && name=hungrezy-backend-migrate
+            docker build --target $target --label org.opencontainers.image.revision=${{ github.sha }} \
+              -t ghcr.io/$owner/$name:${{ github.ref_name }} .
+            docker push ghcr.io/$owner/$name:${{ github.ref_name }}
+          done
