@@ -1,6 +1,10 @@
-import { CACHE_MANAGER, type Cache } from '@nestjs/cache-manager';
-import { Inject, Injectable, NotFoundException } from '@nestjs/common';
-import { TAXONOMY_LIST_KEYS, restaurantCacheKey } from '../cache/cache-keys.js';
+import { Injectable, NotFoundException } from '@nestjs/common';
+import { AppCache } from '../cache/app-cache.service.js';
+import {
+  CATALOG_SCOPE,
+  TAXONOMY_LIST_KEYS,
+  restaurantCacheKey,
+} from '../cache/cache-keys.js';
 import type { Page } from '../common/pagination.js';
 import {
   type RestaurantDetails,
@@ -26,7 +30,7 @@ export { restaurantCacheKey } from '../cache/cache-keys.js';
 export class RestaurantsService {
   constructor(
     private readonly repo: RestaurantsRepository,
-    @Inject(CACHE_MANAGER) private readonly cache: Cache,
+    private readonly cache: AppCache,
   ) {}
 
   list(query: ListRestaurantsQuery): Promise<Page<RestaurantSummary>> {
@@ -53,7 +57,8 @@ export class RestaurantsService {
 
   async create(input: CreateRestaurantInput): Promise<RestaurantDetails> {
     const id = await this.repo.create(input);
-    await this.cache.mdel(TAXONOMY_LIST_KEYS); // restaurant counts changed
+    await this.cache.del(...TAXONOMY_LIST_KEYS); // restaurant counts changed
+    await this.cache.bump(CATALOG_SCOPE); // cached popularity rankings
     return this.getById(id);
   }
 
@@ -87,6 +92,8 @@ export class RestaurantsService {
 
   /** Catalog writes also change the restaurant counts on the cuisine/category lists. */
   private async catalogChanged(id: string): Promise<void> {
-    await this.cache.mdel([restaurantCacheKey(id), ...TAXONOMY_LIST_KEYS]);
+    await this.cache.del(restaurantCacheKey(id), ...TAXONOMY_LIST_KEYS);
+    // Popularity rankings may now include a closed or deactivated place.
+    await this.cache.bump(CATALOG_SCOPE);
   }
 }

@@ -1,6 +1,9 @@
 import { BadRequestException, NotFoundException } from '@nestjs/common';
 import { Prisma } from '../generated/prisma/client.js';
-import { AllExceptionsFilter } from './all-exceptions.filter.js';
+import {
+  AllExceptionsFilter,
+  isDatabaseUnavailable,
+} from './all-exceptions.filter.js';
 
 const known = (code: string) =>
   new Prisma.PrismaClientKnownRequestError('db error', {
@@ -26,6 +29,7 @@ describe('AllExceptionsFilter.describe', () => {
       ),
     ).toEqual({
       statusCode: 400,
+      code: 'validation_failed',
       message: 'Validation failed',
       details,
     });
@@ -44,6 +48,21 @@ describe('AllExceptionsFilter.describe', () => {
       statusCode: 500,
       message: 'Internal server error',
     });
-    expect(filter.describe(known('P1001')).statusCode).toBe(500);
+  });
+
+  it('reports an unreachable database as 503 database_unavailable', () => {
+    expect(filter.describe(known('P1001'))).toMatchObject({
+      statusCode: 503,
+      code: 'database_unavailable',
+    });
+    // What the pg driver adapter throws when the server is down.
+    const refused = Object.assign(
+      new Error('connect ECONNREFUSED 127.0.0.1:5433'),
+      { code: 'ECONNREFUSED' },
+    );
+    expect(
+      filter.describe(new Error('query failed', { cause: refused })),
+    ).toMatchObject({ statusCode: 503, code: 'database_unavailable' });
+    expect(isDatabaseUnavailable(new Error('boom'))).toBe(false);
   });
 });

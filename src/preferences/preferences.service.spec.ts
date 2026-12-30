@@ -1,4 +1,5 @@
 import { BadRequestException } from '@nestjs/common';
+import { memoryAppCache } from '../cache/testing.js';
 import type { PrismaService } from '../prisma/prisma.service.js';
 import { PreferencesService } from './preferences.service.js';
 
@@ -17,10 +18,12 @@ function setup() {
     userPreference: { findUnique: vi.fn().mockResolvedValue(null) },
     $transaction: vi.fn((fn: (t: typeof tx) => unknown) => fn(tx)),
   };
+  const cache = memoryAppCache();
   return {
-    service: new PreferencesService(prisma as unknown as PrismaService),
+    service: new PreferencesService(prisma as unknown as PrismaService, cache),
     prisma,
     tx,
+    cache,
   };
 }
 
@@ -49,8 +52,14 @@ describe('PreferencesService.replace', () => {
     );
   });
 
+  it("invalidates the user's cached recommendations", async () => {
+    const { service, cache } = setup();
+    await service.replace('u1', input);
+    expect(cache.bump).toHaveBeenCalledWith('recs:user:u1');
+  });
+
   it('rejects cuisines the catalogue does not know, naming them', async () => {
-    const { service, tx } = setup();
+    const { service, tx, cache } = setup();
     const error = await service
       .replace('u1', { ...input, cuisines: ['Thai', 'Martian'] })
       .catch((e: unknown) => e);
@@ -59,5 +68,6 @@ describe('PreferencesService.replace', () => {
       details: [{ path: 'cuisines', message: 'Martian' }],
     });
     expect(tx.userPreference.upsert).not.toHaveBeenCalled();
+    expect(cache.bump).not.toHaveBeenCalled();
   });
 });

@@ -1,14 +1,18 @@
 import {
   type CallHandler,
   type ExecutionContext,
-  HttpException,
   Injectable,
   Logger,
   type NestInterceptor,
 } from '@nestjs/common';
 import type { Request, Response } from 'express';
 import { type Observable, tap } from 'rxjs';
+import { AllExceptionsFilter } from './all-exceptions.filter.js';
 import type { AuthUser } from './decorators.js';
+
+// The filter decides the status a failed request is answered with (a lost
+// database is 503, a unique violation 409), so the log records that same one.
+const errors = new AllExceptionsFilter();
 
 export interface AccessLogEntry {
   requestId: string | undefined;
@@ -48,8 +52,7 @@ export class LoggingInterceptor implements NestInterceptor {
         next: () =>
           this.logger.log(entry(http.getResponse<Response>().statusCode)),
         error: (error: unknown) => {
-          const status =
-            error instanceof HttpException ? error.getStatus() : 500;
+          const { statusCode: status } = errors.describe(error);
           if (status >= 500) this.logger.error(entry(status));
           else this.logger.warn(entry(status));
         },

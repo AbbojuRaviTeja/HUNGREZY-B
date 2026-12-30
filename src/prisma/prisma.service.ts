@@ -10,7 +10,10 @@ import { PrismaClient } from '../generated/prisma/client.js';
 
 /**
  * One PrismaClient (and so one pg connection pool) for the whole app.
- * Connecting in onModuleInit makes a bad DATABASE_URL fail at boot.
+ *
+ * pg waits forever for a new connection by default: with the database
+ * unreachable, every request would hang. DATABASE_CONNECT_TIMEOUT_MS bounds
+ * that, so requests fail fast with 503 database_unavailable instead.
  */
 @Injectable()
 export class PrismaService
@@ -21,6 +24,9 @@ export class PrismaService
     super({
       adapter: new PrismaPg({
         connectionString: config.get('DATABASE_URL', { infer: true }),
+        connectionTimeoutMillis: config.get('DATABASE_CONNECT_TIMEOUT_MS', {
+          infer: true,
+        }),
       }),
     });
   }

@@ -1,4 +1,4 @@
-import type { Cache } from '@nestjs/cache-manager';
+import { memoryAppCache } from '../cache/testing.js';
 import { NotFoundException } from '@nestjs/common';
 import type { RestaurantsRepository } from './restaurants.repository.js';
 import {
@@ -34,16 +34,8 @@ const row = {
 };
 
 function setup() {
-  const store = new Map<string, unknown>();
-  const cache = {
-    get: vi.fn(async (k: string) => store.get(k)),
-    set: vi.fn(async (k: string, v: unknown) => void store.set(k, v)),
-    del: vi.fn(async (k: string) => store.delete(k)),
-    mdel: vi.fn(async (keys: string[]) => {
-      for (const k of keys) store.delete(k);
-      return true;
-    }),
-  };
+  const cache = memoryAppCache();
+  const store = cache.store;
   const repo = {
     findById: vi.fn().mockResolvedValue(row),
     update: vi.fn(),
@@ -52,7 +44,7 @@ function setup() {
   };
   const service = new RestaurantsService(
     repo as unknown as RestaurantsRepository,
-    cache as unknown as Cache,
+    cache,
   );
   return { service, repo, cache, store };
 }
@@ -79,16 +71,19 @@ describe('RestaurantsService', () => {
 
   it('clears the cuisine and category lists on catalog writes only', async () => {
     const { service, cache, store } = setup();
-    store.set('taxonomy:cuisine', []);
+    store.set('v2:taxonomy:cuisine', []);
     await service.invalidate('r1'); // a review changed
-    expect(store.has('taxonomy:cuisine')).toBe(true);
+    expect(store.has('v2:taxonomy:cuisine')).toBe(true);
+    expect(cache.bump).not.toHaveBeenCalled();
     await service.deactivate('r1');
-    expect(store.has('taxonomy:cuisine')).toBe(false);
-    expect(cache.mdel).toHaveBeenCalledWith([
-      'restaurant:r1',
-      'taxonomy:category',
-      'taxonomy:cuisine',
-    ]);
+    expect(store.has('v2:taxonomy:cuisine')).toBe(false);
+    expect(cache.del).toHaveBeenLastCalledWith(
+      'v2:restaurant:r1',
+      'v2:taxonomy:category',
+      'v2:taxonomy:cuisine',
+    );
+    // Cached popularity pools are keyed on the catalog generation.
+    expect(cache.bump).toHaveBeenCalledWith('catalog');
   });
 
   it('404s when there is nothing to deactivate or restore', async () => {

@@ -17,6 +17,6 @@ import { RecommendationsService } from './recommendations.service.js';
     PopularityService,
     MlClient,
   ],
-  exports: [MlClient],
+  exports: [MlClient, RecommendationsService],
 })
 export class RecommendationsModule {}

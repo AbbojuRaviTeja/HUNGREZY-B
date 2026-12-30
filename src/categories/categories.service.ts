@@ -1,10 +1,9 @@
-import { CACHE_MANAGER, type Cache } from '@nestjs/cache-manager';
 import {
   ConflictException,
-  Inject,
   Injectable,
   NotFoundException,
 } from '@nestjs/common';
+import { AppCache } from '../cache/app-cache.service.js';
 import { TAXONOMY_LIST_KEYS, taxonomyListKey } from '../cache/cache-keys.js';
 import { slugify } from '../common/slug.js';
 import { PrismaService } from '../prisma/prisma.service.js';
@@ -29,7 +28,7 @@ const listKey = taxonomyListKey;
 export class CategoriesService {
   constructor(
     private readonly prisma: PrismaService,
-    @Inject(CACHE_MANAGER) private readonly cache: Cache,
+    private readonly cache: AppCache,
   ) {}
 
   async list(kind: TaxonomyKind): Promise<TaxonomyEntry[]> {
@@ -83,7 +82,7 @@ export class CategoriesService {
     await this.cache.del(listKey(kind));
   }
 
-  invalidate(): Promise<boolean> {
-    return this.cache.mdel(TAXONOMY_LIST_KEYS);
+  invalidate(): Promise<void> {
+    return this.cache.del(...TAXONOMY_LIST_KEYS);
   }
 }

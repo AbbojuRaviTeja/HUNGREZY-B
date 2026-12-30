@@ -1,4 +1,6 @@
 import { BadRequestException, Injectable } from '@nestjs/common';
+import { AppCache } from '../cache/app-cache.service.js';
+import { userRecScope } from '../cache/cache-keys.js';
 import { slugify } from '../common/slug.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import type { PreferencesInput } from './preferences.schemas.js';
@@ -31,7 +33,10 @@ const include = {
 
 @Injectable()
 export class PreferencesService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly cache: AppCache,
+  ) {}
 
   /** Returns defaults with onboarded=false when the user hasn't onboarded yet. */
   async get(userId: string): Promise<Preferences> {
@@ -86,6 +91,8 @@ export class PreferencesService {
         })),
       });
     });
+    // A significant change: the user's cached rankings must not be served again.
+    await this.cache.bump(userRecScope(userId));
     return this.get(userId);
   }
 }

@@ -1,12 +1,14 @@
-import { CACHE_MANAGER, type Cache } from '@nestjs/cache-manager';
+import { ConfigService } from '@nestjs/config';
+import { AppCache } from '../cache/app-cache.service.js';
+import { ALL_RECS_SCOPE, userRecScope } from '../cache/cache-keys.js';
+import type { Env } from '../config/env.js';
 import {
   BadRequestException,
-  Inject,
   Injectable,
   Logger,
   NotFoundException,
 } from '@nestjs/common';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { type Page, decodeCursor, toPage } from '../common/pagination.js';
 import type {
   CandidateSource,
@@ -26,7 +28,11 @@ import {
 import { RestaurantsRepository } from '../restaurants/restaurants.repository.js';
 import { haversineMeters } from './geo.js';
 import { MlClient, MlUnavailableError } from './ml.client.js';
-import type { MlContext, MlRecommendResponse } from './ml.contract.js';
+import type {
+  MlContext,
+  MlRecommendRequest,
+  MlRecommendResponse,
+} from './ml.contract.js';
 import { PopularityService } from './popularity.service.js';
 import { RecommendationLogRepository } from './recommendation-log.repository.js';
 import {
@@ -127,6 +133,7 @@ function mlContext(
 @Injectable()
 export class RecommendationsService {
   private readonly logger = new Logger(RecommendationsService.name);
+  private readonly recTtlMs: number;
 
   constructor(
     private readonly restaurants: RestaurantsRepository,
@@ -135,8 +142,76 @@ export class RecommendationsService {
     private readonly preferences: PreferencesService,
     private readonly interactions: InteractionsService,
     private readonly log: RecommendationLogRepository,
-    @Inject(CACHE_MANAGER) private readonly cache: Cache,
-  ) {}
+    private readonly cache: AppCache,
+    config: ConfigService<Env, true>,
+  ) {
+    this.recTtlMs = config.get('REC_CACHE_TTL_SECONDS', { infer: true }) * 1000;
+  }
+
+  /**
+   * The user's ML ranking, cached. The key is a hash of exactly the request
+   * sent to the model (preferences, recent interactions, exclusions, place,
+   * hour, k), so any change to those inputs is a different key: a cached
+   * ranking is never stale with respect to what the user did or changed.
+   * On top of that the key embeds two generations: the user's (bumped on
+   * preference changes and feedback, explicit invalidation) and a global one
+   * (bumped when the ML service reports a new model version, or by an admin).
+   * Only successful ML answers are cached, never the popularity fallback, and
+   * business filters are re-applied to fresh rows on every request.
+   */
+  private async rankFromMl(
+    userId: string,
+    request: MlRecommendRequest,
+  ): Promise<MlRecommendResponse | null> {
+    const key =
+      this.recTtlMs > 0
+        ? this.cache.key(
+            'rec',
+            await this.cache.generation(ALL_RECS_SCOPE),
+            await this.cache.generation(userRecScope(userId)),
+            createHash('sha256')
+              .update(JSON.stringify(request))
+              .digest('hex')
+              .slice(0, 40),
+          )
+        : null;
+    if (key) {
+      const cached = await this.cache.get<MlRecommendResponse>(key);
+      if (cached) return cached;
+    }
+    try {
+      const response = await this.ml.recommend(request);
+      await this.noteModelVersion(response.model_version);
+      if (key) await this.cache.set(key, response, this.recTtlMs);
+      return response;
+    } catch (error) {
+      if (!(error instanceof MlUnavailableError)) throw error;
+      this.logger.warn(`${error.message}; serving popularity fallback`);
+      return null;
+    }
+  }
+
+  /** A new model makes every cached ranking obsolete: bump the global generation. */
+  private async noteModelVersion(version: string): Promise<void> {
+    const key = this.cache.key('ml', 'model-version');
+    const seen = await this.cache.get<string>(key);
+    if (seen === version) return;
+    await this.cache.set(key, version, 7 * 24 * 3600 * 1000);
+    if (seen !== undefined) {
+      this.logger.log(`ML model changed ${seen} -> ${version}`);
+      await this.cache.bump(ALL_RECS_SCOPE);
+    }
+  }
+
+  /** Explicit invalidation of one user's cached rankings. */
+  invalidateUser(userId: string): Promise<void> {
+    return this.cache.bump(userRecScope(userId));
+  }
+
+  /** Admin: drop every cached ranking (e.g. right after a model rollback). */
+  invalidateAll(): Promise<void> {
+    return this.cache.bump(ALL_RECS_SCOPE);
+  }
 
   async feed(userId: string, query: FeedQuery): Promise<RecommendationResult> {
     const started = performance.now();
@@ -148,32 +223,26 @@ export class RecommendationsService {
     const near = this.resolveLocation(query, prefs);
     const cuisines = query.category ? [query.category] : prefs.cuisines;
 
-    let mlResponse: MlRecommendResponse | null = null;
-    try {
-      mlResponse = await this.ml.recommend({
-        user_id: userId,
-        k: query.k * OVERFETCH,
-        profile: {
-          cuisines,
-          price_levels: prefs.priceLevels,
-          dietary: prefs.dietary,
-          interactions: recent
-            .filter((event) => event.restaurant.yelpBusinessId !== null)
-            .map((event) => ({
-              business_id: event.restaurant.yelpBusinessId as string,
-              type: event.type as
-                'VIEW' | 'CLICK' | 'SAVE' | 'UNSAVE' | 'DISMISS' | 'REVIEW',
-              weight: INTERACTION_WEIGHTS[event.type],
-              timestamp: event.occurredAt.toISOString(),
-            })),
-        },
-        exclude_business_ids: await this.yelpIdsOf(excludedIds),
-        context: mlContext(near, query),
-      });
-    } catch (error) {
-      if (!(error instanceof MlUnavailableError)) throw error;
-      this.logger.warn(`${error.message}; serving popularity fallback`);
-    }
+    const mlResponse = await this.rankFromMl(userId, {
+      user_id: userId,
+      k: query.k * OVERFETCH,
+      profile: {
+        cuisines,
+        price_levels: prefs.priceLevels,
+        dietary: prefs.dietary,
+        interactions: recent
+          .filter((event) => event.restaurant.yelpBusinessId !== null)
+          .map((event) => ({
+            business_id: event.restaurant.yelpBusinessId as string,
+            type: event.type as
+              'VIEW' | 'CLICK' | 'SAVE' | 'UNSAVE' | 'DISMISS' | 'REVIEW',
+            weight: INTERACTION_WEIGHTS[event.type],
+            timestamp: event.occurredAt.toISOString(),
+          })),
+      },
+      exclude_business_ids: await this.yelpIdsOf(excludedIds),
+      context: mlContext(near, query),
+    });
 
     const result = await this.assemble({
       k: query.k,
@@ -260,6 +329,7 @@ export class RecommendationsService {
       );
     }
     const saved = await this.log.saveFeedback({ requestId, userId, ...input });
+    await this.invalidateUser(userId); // feedback changes what should rank
     return {
       requestId,
       restaurantId: saved.restaurantId,
@@ -309,7 +379,12 @@ export class RecommendationsService {
     yelpId: string,
     k: number,
   ): Promise<MlRecommendResponse | null> {
-    const key = `ml:similar:${yelpId}:${k}`;
+    const key = this.cache.key(
+      'ml-similar',
+      await this.cache.generation(ALL_RECS_SCOPE),
+      yelpId,
+      k,
+    );
     const cached = await this.cache.get<MlRecommendResponse>(key);
     if (cached) return cached;
     try {
@@ -439,10 +514,15 @@ export class RecommendationsService {
       });
     }
 
-    // Popularity top-up: first within the preferred cuisines, then (if a niche
-    // cuisine left the list short) across all cuisines.
+    // Popularity top-up. An explicit filter (cuisines) is a hard rule, also
+    // for the top-up. Preferences are soft: first within the preferred
+    // cuisines, then (if a niche cuisine left the list short) across all.
     const passes =
-      input.fallbackCuisines.length > 0 ? [input.fallbackCuisines, []] : [[]];
+      input.cuisines.length > 0
+        ? [input.cuisines]
+        : input.fallbackCuisines.length > 0
+          ? [input.fallbackCuisines, []]
+          : [[]];
     for (const cuisines of passes) {
       const missing = input.k - items.length;
       if (missing <= 0) break;

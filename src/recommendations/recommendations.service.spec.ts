@@ -1,5 +1,7 @@
 import { BadRequestException, NotFoundException } from '@nestjs/common';
-import type { Cache } from '@nestjs/cache-manager';
+import type { ConfigService } from '@nestjs/config';
+import { memoryAppCache } from '../cache/testing.js';
+import type { Env } from '../config/env.js';
 import type { InteractionsService } from '../interactions/interactions.service.js';
 import type { PreferencesService } from '../preferences/preferences.service.js';
 import type { SummaryRow } from '../restaurants/restaurant.view.js';
@@ -127,11 +129,10 @@ function setup(ml: Partial<MlClient>) {
     saveFeedback: vi.fn(),
     history: vi.fn(),
   };
-  const store = new Map<string, unknown>();
-  const cache = {
-    get: vi.fn(async (k: string) => store.get(k)),
-    set: vi.fn(async (k: string, v: unknown) => void store.set(k, v)),
-  };
+  const cache = memoryAppCache();
+  const config = {
+    get: (key: string) => ({ REC_CACHE_TTL_SECONDS: 120 })[key],
+  } as unknown as ConfigService<Env, true>;
   const service = new RecommendationsService(
     restaurants as unknown as RestaurantsRepository,
     ml as MlClient,
@@ -139,7 +140,8 @@ function setup(ml: Partial<MlClient>) {
     preferences as unknown as PreferencesService,
     interactions as unknown as InteractionsService,
     log as unknown as RecommendationLogRepository,
-    cache as unknown as Cache,
+    cache,
+    config,
   );
   return { service, popularity, log, cache };
 }
@@ -333,5 +335,67 @@ describe('RecommendationsService.feedback', () => {
       restaurantId: 'near-thai',
       type: 'NOT_INTERESTED',
     });
+  });
+});
+
+describe('RecommendationsService user ranking cache', () => {
+  const ranking = {
+    model_version: 'hybrid-v1',
+    items: [{ business_id: 'y-near-thai', score: 0.9, source: 'content' }],
+  };
+
+  it('reuses the ML ranking while the inputs are unchanged', async () => {
+    const recommend = vi.fn().mockResolvedValue(ranking);
+    const { service } = setup({ recommend });
+    await service.feed('user-1', { k: 1 });
+    await service.feed('user-1', { k: 1 });
+    expect(recommend).toHaveBeenCalledTimes(1);
+    // A different request (another k) is a different key.
+    await service.feed('user-1', { k: 2 });
+    expect(recommend).toHaveBeenCalledTimes(2);
+  });
+
+  it('is invalidated by preference changes, feedback and a new model', async () => {
+    const recommend = vi.fn().mockResolvedValue(ranking);
+    const { service, cache } = setup({ recommend });
+    await service.feed('user-1', { k: 1 });
+    await cache.bump('recs:user:user-1'); // what PreferencesService does on save
+    await service.feed('user-1', { k: 1 });
+    expect(recommend).toHaveBeenCalledTimes(2);
+
+    // The ML service reports a new model: every cached ranking is dropped.
+    recommend.mockResolvedValue({ ...ranking, model_version: 'hybrid-v2' });
+    await service.invalidateUser('user-1');
+    await service.feed('user-1', { k: 1 });
+    expect(cache.bump).toHaveBeenLastCalledWith('recs:all');
+  });
+
+  it('never caches the popularity fallback', async () => {
+    const recommend = vi
+      .fn()
+      .mockRejectedValueOnce(new MlUnavailableError('down', 'connection'))
+      .mockResolvedValue(ranking);
+    const { service } = setup({ recommend });
+    const first = await service.feed('user-1', { k: 1 });
+    expect(first.items[0].source).toBe('POPULARITY_FALLBACK');
+    const second = await service.feed('user-1', { k: 1 });
+    expect(second.items[0].source).toBe('CONTENT');
+    expect(recommend).toHaveBeenCalledTimes(2);
+  });
+
+  it('applies live business rules to a cached ranking', async () => {
+    const recommend = vi.fn().mockResolvedValue(ranking);
+    const { service } = setup({ recommend });
+    await service.feed('user-1', { k: 1 });
+    // The restaurant closes after the ranking was cached.
+    catalog[0].isOpen = false;
+    try {
+      const result = await service.feed('user-1', { k: 1 });
+      expect(result.items.map((i) => i.restaurant.id)).not.toContain(
+        'near-thai',
+      );
+    } finally {
+      catalog[0].isOpen = true;
+    }
   });
 });

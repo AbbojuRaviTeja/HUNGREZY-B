@@ -1,4 +1,14 @@
-import { Body, Controller, Get, Param, Patch, Query } from '@nestjs/common';
+import {
+  Body,
+  Controller,
+  Get,
+  HttpCode,
+  HttpStatus,
+  Param,
+  Patch,
+  Post,
+  Query,
+} from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { z } from 'zod';
 import {
@@ -17,6 +27,7 @@ import { ApiZodBody, ApiZodQuery } from '../common/zod.js';
 import type { Prisma } from '../generated/prisma/client.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { MlClient } from '../recommendations/ml.client.js';
+import { RecommendationsService } from '../recommendations/recommendations.service.js';
 
 const listUsersSchema = pageQuerySchema.extend({
   q: z.string().trim().min(1).max(100).optional(),
@@ -40,6 +51,7 @@ export class AdminController {
   constructor(
     private readonly prisma: PrismaService,
     private readonly ml: MlClient,
+    private readonly recommendations: RecommendationsService,
   ) {}
 
   @Get('users')
@@ -102,8 +114,15 @@ export class AdminController {
   }
 
   @Get('ml/health')
-  mlHealth() {
-    return this.ml.health();
+  async mlHealth() {
+    return { ...(await this.ml.health()), circuit: this.ml.circuit() };
+  }
+
+  /** Drops every cached ranking, e.g. right after a model rollback. */
+  @Post('cache/recommendations/invalidate')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  invalidateRecommendations(): Promise<void> {
+    return this.recommendations.invalidateAll();
   }
 
   /** Every model build that has served lists, newest first, with usage counts. */
