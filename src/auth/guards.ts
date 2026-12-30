@@ -32,26 +32,31 @@ export class JwtAuthGuard implements CanActivate {
       context.getHandler(),
       context.getClass(),
     ]);
-    if (isPublic) return true;
-
     const request = context
       .switchToHttp()
       .getRequest<Request & { user?: AuthUser }>();
     const [scheme, token] = request.headers.authorization?.split(' ') ?? [];
-    if (scheme !== 'Bearer' || !token)
-      throw new UnauthorizedException('Missing bearer token');
+    const hasToken = scheme === 'Bearer' && Boolean(token);
 
+    // Public routes still recognise a signed-in caller (e.g. to attribute a
+    // "similar" list to them), but a missing or bad token never blocks them.
+    if (isPublic) {
+      if (hasToken)
+        request.user = await this.verify(token).catch(() => undefined);
+      return true;
+    }
+    if (!hasToken) throw new UnauthorizedException('Missing bearer token');
     try {
-      const payload = await this.jwt.verifyAsync<JwtPayload>(token);
-      request.user = {
-        id: payload.sub,
-        email: payload.email,
-        role: payload.role,
-      };
+      request.user = await this.verify(token);
       return true;
     } catch {
       throw new UnauthorizedException('Invalid or expired access token');
     }
+  }
+
+  private async verify(token: string): Promise<AuthUser> {
+    const payload = await this.jwt.verifyAsync<JwtPayload>(token);
+    return { id: payload.sub, email: payload.email, role: payload.role };
   }
 }
 

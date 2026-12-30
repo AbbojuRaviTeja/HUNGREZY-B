@@ -1,16 +1,20 @@
 import { Body, Controller, Get, Param, Patch, Query } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
 import { z } from 'zod';
-import { type PublicUser, toPublicUser } from '../auth/auth.service.js';
+import {
+  type PublicUser,
+  toPublicUser,
+  withProfile,
+} from '../auth/auth.service.js';
 import { Roles } from '../common/decorators.js';
 import {
   type Page,
   decodeCursor,
-  idCursorSchema,
   pageQuerySchema,
   toPage,
 } from '../common/pagination.js';
 import { ApiZodBody, ApiZodQuery } from '../common/zod.js';
+import type { Prisma } from '../generated/prisma/client.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { MlClient } from '../recommendations/ml.client.js';
 
@@ -26,6 +30,8 @@ type SetRoleInput = z.infer<typeof setRoleSchema>;
  * Admin-only operations. Review moderation is DELETE /reviews/:id (admins may
  * delete any review); restaurant edits are POST/PATCH /restaurants.
  */
+const userCursorSchema = z.object({ t: z.iso.datetime(), id: z.uuid() });
+
 @ApiTags('admin')
 @ApiBearerAuth()
 @Roles('ADMIN')
@@ -42,24 +48,41 @@ export class AdminController {
     @Query({ schema: listUsersSchema }) query: ListUsersQuery,
   ): Promise<Page<PublicUser>> {
     const cursor = query.cursor
-      ? decodeCursor(query.cursor, idCursorSchema)
+      ? decodeCursor(query.cursor, userCursorSchema)
       : undefined;
+    const search: Prisma.UserWhereInput = query.q
+      ? {
+          OR: [
+            { email: { contains: query.q, mode: 'insensitive' } },
+            {
+              profile: {
+                displayName: { contains: query.q, mode: 'insensitive' },
+              },
+            },
+          ],
+        }
+      : {};
+    // Explicit keyset on (createdAt DESC, id): see RestaurantsRepository.
+    const after: Prisma.UserWhereInput = cursor
+      ? {
+          createdAt: { lte: new Date(cursor.t) },
+          OR: [
+            { createdAt: { lt: new Date(cursor.t) } },
+            { createdAt: new Date(cursor.t), id: { gt: cursor.id } },
+          ],
+        }
+      : {};
     const rows = await this.prisma.user.findMany({
-      where: query.q
-        ? {
-            OR: [
-              { email: { contains: query.q, mode: 'insensitive' } },
-              { displayName: { contains: query.q, mode: 'insensitive' } },
-            ],
-          }
-        : {},
+      where: { AND: [search, after] },
       orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
+      include: withProfile,
       take: query.limit + 1,
-      ...(cursor && { cursor: { id: cursor.id }, skip: 1 }),
     });
-    return toPage(rows.map(toPublicUser), query.limit, (last) => ({
+    const page = toPage(rows, query.limit, (last) => ({
+      t: last.createdAt.toISOString(),
       id: last.id,
     }));
+    return { items: page.items.map(toPublicUser), nextCursor: page.nextCursor };
   }
 
   /** Takes effect when the user's current access token expires (<= 15 min). */
@@ -73,6 +96,7 @@ export class AdminController {
       await this.prisma.user.update({
         where: { id },
         data: { role: body.role },
+        include: withProfile,
       }),
     );
   }
@@ -80,5 +104,18 @@ export class AdminController {
   @Get('ml/health')
   mlHealth() {
     return this.ml.health();
+  }
+
+  /** Every model build that has served lists, newest first, with usage counts. */
+  @Get('model-versions')
+  async modelVersions() {
+    const rows = await this.prisma.modelVersion.findMany({
+      orderBy: { firstSeenAt: 'desc' },
+      include: { _count: { select: { requests: true } } },
+    });
+    return rows.map(({ _count, ...row }) => ({
+      ...row,
+      requests: _count.requests,
+    }));
   }
 }

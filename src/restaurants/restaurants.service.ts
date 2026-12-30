@@ -1,230 +1,92 @@
-import { Injectable, NotFoundException } from '@nestjs/common';
-import { z } from 'zod';
+import { CACHE_MANAGER, type Cache } from '@nestjs/cache-manager';
+import { Inject, Injectable, NotFoundException } from '@nestjs/common';
+import { TAXONOMY_LIST_KEYS, restaurantCacheKey } from '../cache/cache-keys.js';
+import type { Page } from '../common/pagination.js';
 import {
-  type Page,
-  decodeCursor,
-  idCursorSchema,
-  toPage,
-} from '../common/pagination.js';
-import type { Prisma, Restaurant } from '../generated/prisma/client.js';
-import { nearbyRestaurants } from '../generated/prisma/sql.js';
-import { PrismaService } from '../prisma/prisma.service.js';
-import { type RatingSummary, summarizeRating } from './rating.js';
+  type RestaurantDetails,
+  type RestaurantSummary,
+  toDetails,
+} from './restaurant.view.js';
+import { RestaurantsRepository } from './restaurants.repository.js';
 import type {
   CreateRestaurantInput,
   ListRestaurantsQuery,
   UpdateRestaurantInput,
 } from './restaurants.schemas.js';
 
-export interface RestaurantSummary {
-  id: string;
-  yelpBusinessId: string | null;
-  name: string;
-  address: string | null;
-  city: string;
-  state: string;
-  latitude: number;
-  longitude: number;
-  categories: string[];
-  priceLevel: number | null;
-  isOpen: boolean;
-  rating: RatingSummary;
-  distanceMeters?: number;
-}
+export type {
+  RestaurantDetails,
+  RestaurantSummary,
+} from './restaurant.view.js';
+export { toSummary } from './restaurant.view.js';
 
-export interface RestaurantDetails extends RestaurantSummary {
-  postalCode: string | null;
-  attributes: Prisma.JsonValue;
-  hours: Prisma.JsonValue;
-}
-
-const nearCursorSchema = z.object({ d: z.number(), id: z.uuid() });
-
-type SummaryRow = Pick<
-  Restaurant,
-  | 'id'
-  | 'yelpBusinessId'
-  | 'name'
-  | 'address'
-  | 'city'
-  | 'state'
-  | 'latitude'
-  | 'longitude'
-  | 'categories'
-  | 'priceLevel'
-  | 'isOpen'
-  | 'yelpStars'
-  | 'yelpReviewCount'
-  | 'ratingSum'
-  | 'ratingCount'
->;
-
-export function toSummary(row: SummaryRow): RestaurantSummary {
-  return {
-    id: row.id,
-    yelpBusinessId: row.yelpBusinessId,
-    name: row.name,
-    address: row.address,
-    city: row.city,
-    state: row.state,
-    latitude: row.latitude,
-    longitude: row.longitude,
-    categories: row.categories,
-    priceLevel: row.priceLevel,
-    isOpen: row.isOpen,
-    rating: summarizeRating(row),
-  };
-}
-
-const summarySelect = {
-  id: true,
-  yelpBusinessId: true,
-  name: true,
-  address: true,
-  city: true,
-  state: true,
-  latitude: true,
-  longitude: true,
-  categories: true,
-  priceLevel: true,
-  isOpen: true,
-  yelpStars: true,
-  yelpReviewCount: true,
-  ratingSum: true,
-  ratingCount: true,
-} satisfies Prisma.RestaurantSelect;
+export { restaurantCacheKey } from '../cache/cache-keys.js';
 
 @Injectable()
 export class RestaurantsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly repo: RestaurantsRepository,
+    @Inject(CACHE_MANAGER) private readonly cache: Cache,
+  ) {}
 
   list(query: ListRestaurantsQuery): Promise<Page<RestaurantSummary>> {
     return query.lat !== undefined && query.lng !== undefined
-      ? this.listNearby(query, query.lat, query.lng)
-      : this.listByPopularity(query);
+      ? this.repo.nearby({ ...query, lat: query.lat, lng: query.lng })
+      : this.repo.browse(query);
   }
 
   /**
-   * Browse/text-search mode, most-reviewed first. Prisma's cursor seeks to the
-   * cursor row and continues in (yelpReviewCount desc, id) order; id breaks
-   * ties so the order is total and no row is skipped or repeated.
-   * minRating here filters on Yelp stars, the only rating Prisma can filter on
-   * without SQL; near-me mode uses the combined rating.
+   * Restaurant pages are the most-read data and change rarely, so details are
+   * cached (cache-aside, CACHE_TTL_SECONDS). Every write path below, and review
+   * writes, call invalidate(), so a change is visible on the next read.
    */
-  private async listByPopularity(
-    query: ListRestaurantsQuery,
-  ): Promise<Page<RestaurantSummary>> {
-    const where: Prisma.RestaurantWhereInput = {
-      ...(query.q && { name: { contains: query.q, mode: 'insensitive' } }),
-      ...(query.city && { city: { equals: query.city, mode: 'insensitive' } }),
-      ...(query.category && { categories: { has: query.category } }),
-      ...(query.priceLevel && { priceLevel: query.priceLevel }),
-      ...(query.minRating !== undefined && {
-        yelpStars: { gte: query.minRating },
-      }),
-    };
-    const cursor = query.cursor
-      ? decodeCursor(query.cursor, idCursorSchema)
-      : undefined;
-
-    const rows = await this.prisma.restaurant.findMany({
-      where,
-      select: summarySelect,
-      orderBy: [{ yelpReviewCount: 'desc' }, { id: 'asc' }],
-      take: query.limit + 1,
-      ...(cursor && { cursor: { id: cursor.id }, skip: 1 }),
-    });
-    return toPage(rows.map(toSummary), query.limit, (last) => ({
-      id: last.id,
-    }));
-  }
-
-  /** Near-me mode: PostGIS radius search, nearest first (TypedSQL). */
-  private async listNearby(
-    query: ListRestaurantsQuery,
-    lat: number,
-    lng: number,
-  ): Promise<Page<RestaurantSummary>> {
-    const cursor = query.cursor
-      ? decodeCursor(query.cursor, nearCursorSchema)
-      : undefined;
-    const rows = await this.prisma.$queryRawTyped(
-      nearbyRestaurants(
-        lat,
-        lng,
-        query.radiusKm * 1000,
-        query.category ?? null,
-        query.priceLevel ?? null,
-        query.minRating ?? null,
-        cursor?.d ?? null,
-        cursor?.id ?? null,
-        query.limit + 1,
-      ),
-    );
-    const items = rows.map((row) => ({
-      ...toSummary({
-        id: row.id,
-        yelpBusinessId: row.yelpBusinessId,
-        name: row.name,
-        address: row.address,
-        city: row.city,
-        state: row.state,
-        latitude: row.latitude,
-        longitude: row.longitude,
-        categories: row.categories ?? [],
-        priceLevel: row.priceLevel,
-        isOpen: row.isOpen,
-        yelpStars: row.yelpStars,
-        yelpReviewCount: row.yelpReviewCount,
-        ratingSum: row.ratingSum,
-        ratingCount: row.ratingCount,
-      }),
-      distanceMeters: Math.round(row.distanceMeters ?? 0),
-      // Keep the exact distance for the cursor; the rounded one is for display.
-      exactDistance: row.distanceMeters ?? 0,
-    }));
-    const page = toPage(items, query.limit, (last) => ({
-      d: last.exactDistance,
-      id: last.id,
-    }));
-    return {
-      nextCursor: page.nextCursor,
-      items: page.items.map(({ exactDistance: _exact, ...item }) => item),
-    };
-  }
-
   async getById(id: string): Promise<RestaurantDetails> {
-    const row = await this.prisma.restaurant.findUnique({ where: { id } });
+    const key = restaurantCacheKey(id);
+    const cached = await this.cache.get<RestaurantDetails>(key);
+    if (cached) return cached;
+    const row = await this.repo.findById(id);
     if (!row) throw new NotFoundException('Restaurant not found');
-    return {
-      ...toSummary(row),
-      postalCode: row.postalCode,
-      attributes: row.attributes,
-      hours: row.hours,
-    };
+    const details = toDetails(row);
+    await this.cache.set(key, details);
+    return details;
   }
 
   async create(input: CreateRestaurantInput): Promise<RestaurantDetails> {
-    const row = await this.prisma.restaurant.create({
-      data: {
-        ...input,
-        attributes: input.attributes as Prisma.InputJsonValue | undefined,
-      },
-    });
-    return this.getById(row.id);
+    const id = await this.repo.create(input);
+    await this.cache.mdel(TAXONOMY_LIST_KEYS); // restaurant counts changed
+    return this.getById(id);
   }
 
   async update(
     id: string,
     input: UpdateRestaurantInput,
   ): Promise<RestaurantDetails> {
-    await this.prisma.restaurant.update({
-      where: { id },
-      data: {
-        ...input,
-        attributes: input.attributes as Prisma.InputJsonValue | undefined,
-      },
-    });
+    await this.repo.update(id, input);
+    await this.catalogChanged(id);
     return this.getById(id);
+  }
+
+  /** Deactivates (soft delete): history that references it stays intact. */
+  async deactivate(id: string): Promise<void> {
+    if (!(await this.repo.softDelete(id)))
+      throw new NotFoundException('Restaurant not found');
+    await this.catalogChanged(id);
+  }
+
+  async restore(id: string): Promise<RestaurantDetails> {
+    if (!(await this.repo.restore(id)))
+      throw new NotFoundException('No deactivated restaurant with this id');
+    await this.catalogChanged(id);
+    return this.getById(id);
+  }
+
+  /** Drops the cached details (reviews and ratings call this too). */
+  async invalidate(id: string): Promise<void> {
+    await this.cache.del(restaurantCacheKey(id));
+  }
+
+  /** Catalog writes also change the restaurant counts on the cuisine/category lists. */
+  private async catalogChanged(id: string): Promise<void> {
+    await this.cache.mdel([restaurantCacheKey(id), ...TAXONOMY_LIST_KEYS]);
   }
 }

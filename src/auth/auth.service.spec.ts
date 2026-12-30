@@ -2,17 +2,17 @@ import { ConflictException, UnauthorizedException } from '@nestjs/common';
 import type { ConfigService } from '@nestjs/config';
 import type { JwtService } from '@nestjs/jwt';
 import type { Env } from '../config/env.js';
-import { Prisma, type User } from '../generated/prisma/client.js';
+import { Prisma } from '../generated/prisma/client.js';
 import type { PrismaService } from '../prisma/prisma.service.js';
-import { AuthService } from './auth.service.js';
+import { AuthService, type UserWithProfile } from './auth.service.js';
 import type { PasswordService } from './password.service.js';
 import { hashRefreshToken } from './tokens.js';
 
-const user: User = {
+const user: UserWithProfile = {
   id: 'user-1',
   email: 'a@b.test',
   passwordHash: 'hash',
-  displayName: 'A',
+  profile: { displayName: 'A' },
   role: 'USER',
   createdAt: new Date('2026-01-01'),
   updatedAt: new Date('2026-01-01'),
@@ -71,6 +71,11 @@ describe('AuthService', () => {
 
     expect(result.accessToken).toBe('access.jwt');
     expect(result.user).not.toHaveProperty('passwordHash');
+    expect(result.user.displayName).toBe('A');
+    // the profile is created in the same nested write as the account
+    expect(prisma.user.create.mock.calls[0][0].data.profile).toEqual({
+      create: { displayName: 'A' },
+    });
     const stored = prisma.refreshToken.create.mock.calls[0][0].data;
     expect(stored.tokenHash).toBe(hashRefreshToken(result.refreshToken));
     expect(stored.tokenHash).not.toBe(result.refreshToken);

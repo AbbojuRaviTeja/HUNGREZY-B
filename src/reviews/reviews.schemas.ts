@@ -7,6 +7,9 @@ export const createReviewSchema = z.object({
 });
 export type CreateReviewInput = z.infer<typeof createReviewSchema>;
 
+export const rateSchema = z.object({ rating: z.number().int().min(1).max(5) });
+export type RateInput = z.infer<typeof rateSchema>;
+
 export const updateReviewSchema = createReviewSchema
   .partial()
   .refine(

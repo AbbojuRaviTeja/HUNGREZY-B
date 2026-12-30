@@ -1,19 +1,14 @@
-import {
-  BadRequestException,
-  Injectable,
-  NotFoundException,
-} from '@nestjs/common';
-import { z } from 'zod';
-import { type Page, decodeCursor, toPage } from '../common/pagination.js';
+import { BadRequestException, Injectable } from '@nestjs/common';
 import { Prisma } from '../generated/prisma/client.js';
-import { PrismaService } from '../prisma/prisma.service.js';
 import {
-  type RestaurantSummary,
-  toSummary,
-} from '../restaurants/restaurants.service.js';
-import type {
-  ListSavedQuery,
-  RecordInteractionsInput,
+  type EventRow,
+  InteractionsRepository,
+} from './interactions.repository.js';
+import {
+  type ClientEvent,
+  MAX_CLOCK_SKEW_MS,
+  MAX_EVENT_AGE_MS,
+  type RecordInteractionsInput,
 } from './interactions.schemas.js';
 
 /** Weights for implicit feedback, sent to the ML service as confidence. */
@@ -23,35 +18,53 @@ export const INTERACTION_WEIGHTS = {
   CLICK: 2,
   SAVE: 4,
   UNSAVE: -2,
-  DISMISS: -3,
+  VISIT: 4,
+  RATING: 0, // explicit: the ML side reads ratings, not this weight
   REVIEW: 5,
+  DISMISS: -3,
+  SHARE: 3,
 } as const;
 
-const savedCursorSchema = z.object({ t: z.iso.datetime(), id: z.uuid() });
-
-export interface SavedItem {
-  savedAt: Date;
-  restaurant: RestaurantSummary;
+export interface IngestResult {
+  received: number;
+  inserted: number;
+  duplicates: number;
 }
 
 @Injectable()
 export class InteractionsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(private readonly repo: InteractionsRepository) {}
 
+  /**
+   * Validates timestamps against the server clock, checks that every requestId
+   * is one of the user's own recommendation lists, then inserts idempotently.
+   * The response says how many were new and how many were retries.
+   */
   async record(
     userId: string,
     input: RecordInteractionsInput,
-  ): Promise<{ recorded: number }> {
-    try {
-      const result = await this.prisma.interaction.createMany({
-        data: input.events.map((event) => ({
-          userId,
-          restaurantId: event.restaurantId,
-          type: event.type,
-          ...(event.context && { context: event.context }),
+    now = new Date(),
+  ): Promise<IngestResult> {
+    const rows = input.events.map((event) => this.toRow(userId, event, now));
+    const requestIds = [...new Set(rows.flatMap((r) => r.requestId ?? []))];
+    const owned = await this.repo.ownedRequestIds(userId, requestIds);
+    const foreign = requestIds.filter((id) => !owned.has(id));
+    if (foreign.length > 0) {
+      throw new BadRequestException({
+        message: 'Unknown requestId',
+        details: foreign.map((id) => ({
+          path: 'events.requestId',
+          message: id,
         })),
       });
-      return { recorded: result.count };
+    }
+    try {
+      const { inserted } = await this.repo.ingest(rows);
+      return {
+        received: rows.length,
+        inserted,
+        duplicates: rows.length - inserted,
+      };
     } catch (error) {
       if (
         error instanceof Prisma.PrismaClientKnownRequestError &&
@@ -63,98 +76,37 @@ export class InteractionsService {
     }
   }
 
-  /** The user's most recent signals, newest first: input for the ML profile. */
-  recent(userId: string, take = 200) {
-    return this.prisma.interaction.findMany({
-      where: { userId, type: { not: 'IMPRESSION' } },
-      orderBy: { createdAt: 'desc' },
-      take,
-      select: {
-        type: true,
-        createdAt: true,
-        restaurant: { select: { id: true, yelpBusinessId: true } },
-      },
-    });
-  }
-
-  /**
-   * PUT semantics: saving twice is a no-op, not an error. The SAVE
-   * interaction is written only when the save is new, in the same transaction.
-   */
-  async save(userId: string, restaurantId: string): Promise<{ saved: true }> {
-    try {
-      await this.prisma.$transaction(async (tx) => {
-        const existing = await tx.savedRestaurant.findUnique({
-          where: { userId_restaurantId: { userId, restaurantId } },
-        });
-        if (existing) return;
-        await tx.savedRestaurant.create({ data: { userId, restaurantId } });
-        await tx.interaction.create({
-          data: { userId, restaurantId, type: 'SAVE' },
-        });
+  toRow(userId: string, event: ClientEvent, now: Date): EventRow {
+    const occurredAt = event.occurredAt ? new Date(event.occurredAt) : now;
+    const age = now.getTime() - occurredAt.getTime();
+    if (age > MAX_EVENT_AGE_MS || age < -MAX_CLOCK_SKEW_MS) {
+      throw new BadRequestException({
+        message: 'occurredAt is outside the accepted window',
+        details: [
+          {
+            path: 'events.occurredAt',
+            message: 'must be within the last 7 days and not in the future',
+          },
+        ],
       });
-    } catch (error) {
-      if (error instanceof Prisma.PrismaClientKnownRequestError) {
-        if (error.code === 'P2003')
-          throw new NotFoundException('Restaurant not found');
-        if (error.code === 'P2002') return { saved: true }; // concurrent duplicate save
-      }
-      throw error;
     }
-    return { saved: true };
+    return {
+      userId,
+      restaurantId: event.restaurantId,
+      type: event.type,
+      clientEventId: event.clientEventId,
+      occurredAt,
+      ...(event.surface && { surface: event.surface }),
+      ...(event.requestId && { requestId: event.requestId }),
+      ...(event.position && { position: event.position }),
+    };
   }
 
-  async unsave(userId: string, restaurantId: string): Promise<void> {
-    await this.prisma.$transaction(async (tx) => {
-      const removed = await tx.savedRestaurant.deleteMany({
-        where: { userId, restaurantId },
-      });
-      if (removed.count > 0) {
-        await tx.interaction.create({
-          data: { userId, restaurantId, type: 'UNSAVE' },
-        });
-      }
-    });
+  recent(userId: string, take = 200) {
+    return this.repo.recent(userId, take);
   }
 
-  async listSaved(
-    userId: string,
-    query: ListSavedQuery,
-  ): Promise<Page<SavedItem>> {
-    const cursor = query.cursor
-      ? decodeCursor(query.cursor, savedCursorSchema)
-      : undefined;
-    const rows = await this.prisma.savedRestaurant.findMany({
-      where: {
-        userId,
-        ...(cursor && {
-          OR: [
-            { createdAt: { lt: new Date(cursor.t) } },
-            { createdAt: new Date(cursor.t), restaurantId: { gt: cursor.id } },
-          ],
-        }),
-      },
-      orderBy: [{ createdAt: 'desc' }, { restaurantId: 'asc' }],
-      take: query.limit + 1,
-      include: { restaurant: true },
-    });
-    const items = rows.map((row) => ({
-      savedAt: row.createdAt,
-      restaurant: toSummary(row.restaurant),
-    }));
-    return toPage(items, query.limit, (last) => ({
-      t: last.savedAt.toISOString(),
-      id: last.restaurant.id,
-    }));
-  }
-
-  /** Restaurant ids the user has explicitly rejected or reviewed: never re-recommend. */
-  async excludedRestaurantIds(userId: string): Promise<string[]> {
-    const rows = await this.prisma.interaction.findMany({
-      where: { userId, type: { in: ['DISMISS', 'REVIEW'] } },
-      select: { restaurantId: true },
-      distinct: ['restaurantId'],
-    });
-    return rows.map((row) => row.restaurantId);
+  excludedRestaurantIds(userId: string): Promise<string[]> {
+    return this.repo.excludedRestaurantIds(userId);
   }
 }

@@ -10,6 +10,10 @@
  * - Users get an "app:" prefix, so an app user can never be mistaken for a Yelp user.
  * - REVIEW is not exported here: the star rating lives in the Review table and is
  *   explicit feedback, which the ML side handles separately from implicit events.
+ * - VISIT, SHARE and RATING are not exported yet: the ML event schema does not
+ *   know them (VISIT/SHARE could become positive signals there later).
+ * - rank is the 0-based position in the recommendation list the event came from;
+ *   model_version is the model that produced that list.
  * - event_id is the Interaction id, so re-importing an overlapping export is
  *   idempotent on the ML side.
  */
@@ -30,10 +34,25 @@ export interface InteractionRow {
   id: bigint;
   userId: string;
   type: InteractionType;
-  createdAt: Date;
+  occurredAt: Date;
+  position: number | null;
+  /** Rows written before request tracking carried modelVersion here. */
   context: unknown;
   restaurant: { yelpBusinessId: string | null };
+  request: { modelVersion: { version: string } | null } | null;
 }
+
+/** The select that produces an InteractionRow. */
+export const interactionRowSelect = {
+  id: true,
+  userId: true,
+  type: true,
+  occurredAt: true,
+  position: true,
+  context: true,
+  restaurant: { select: { yelpBusinessId: true } },
+  request: { select: { modelVersion: { select: { version: true } } } },
+} as const;
 
 export interface AppEventRecord {
   export_version: typeof EXPORT_VERSION;
@@ -64,17 +83,18 @@ export function toAppEvent(
   const businessId = row.restaurant.yelpBusinessId;
   if (!businessId) return { skip: 'not_in_ml_catalog' };
 
-  const rank = contextField(row.context, 'rank');
-  const modelVersion = contextField(row.context, 'modelVersion');
+  const legacyModel = contextField(row.context, 'modelVersion');
+  const modelVersion =
+    row.request?.modelVersion?.version ??
+    (typeof legacyModel === 'string' ? legacyModel : null);
   return {
     export_version: EXPORT_VERSION,
     event_id: row.id.toString(),
     user_id: `app:${row.userId}`,
     business_id: businessId,
     event_type: row.type.toLowerCase() as AppEventRecord['event_type'],
-    event_ts: row.createdAt.toISOString(),
-    rank:
-      Number.isInteger(rank) && (rank as number) >= 0 ? (rank as number) : null,
-    model_version: typeof modelVersion === 'string' ? modelVersion : null,
+    event_ts: row.occurredAt.toISOString(),
+    rank: row.position !== null && row.position >= 1 ? row.position - 1 : null,
+    model_version: modelVersion,
   };
 }

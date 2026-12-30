@@ -35,6 +35,34 @@ describe('JwtAuthGuard', () => {
     );
   });
 
+  it('recognises a valid token on a public route and ignores a bad one', async () => {
+    const guard = new JwtAuthGuard(
+      jwt as unknown as JwtService,
+      reflectorWith({ [IS_PUBLIC_KEY]: true }),
+    );
+    jwt.verifyAsync.mockResolvedValueOnce({
+      sub: 'u1',
+      email: 'a@b.test',
+      role: 'USER',
+    });
+    const signedIn: Record<string, unknown> = {
+      headers: { authorization: 'Bearer good' },
+    };
+    await expect(guard.canActivate(contextWith(signedIn))).resolves.toBe(true);
+    expect(signedIn.user).toEqual({
+      id: 'u1',
+      email: 'a@b.test',
+      role: 'USER',
+    });
+
+    jwt.verifyAsync.mockRejectedValueOnce(new Error('expired'));
+    const stale: Record<string, unknown> = {
+      headers: { authorization: 'Bearer old' },
+    };
+    await expect(guard.canActivate(contextWith(stale))).resolves.toBe(true);
+    expect(stale.user).toBeUndefined();
+  });
+
   it('rejects a missing or non-bearer Authorization header', async () => {
     const guard = new JwtAuthGuard(
       jwt as unknown as JwtService,

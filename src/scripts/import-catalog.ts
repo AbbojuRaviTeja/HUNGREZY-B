@@ -21,7 +21,9 @@ import {
   catalogRecordSchema,
   matchesFilter,
   toRestaurantData,
+  toTaxonomy,
 } from './catalog.js';
+import { ensureTaxonomy, normaliseNames } from '../restaurants/taxonomy.js';
 
 const BATCH_SIZE = 500;
 const MAX_REPORTED_ERRORS = 5;
@@ -46,23 +48,72 @@ async function main(): Promise<void> {
   let invalid = 0;
   let skipped = 0;
   let imported = 0;
-  let batch: ReturnType<typeof toRestaurantData>[] = [];
+  let batch: {
+    data: ReturnType<typeof toRestaurantData>;
+    taxonomy: ReturnType<typeof toTaxonomy>;
+  }[] = [];
 
+  // One transaction per batch: restaurants, their categories and cuisines are
+  // written together, so an interrupted import never leaves a restaurant
+  // without its links. Taxonomy rows are ensured once per batch and the join
+  // rows rewritten with two set-based statements, not per restaurant.
   const flush = async () => {
     if (batch.length === 0) return;
     await prisma.$transaction(
-      batch.map((data) => {
-        const row = {
-          ...data,
-          attributes: data.attributes as Prisma.InputJsonValue,
-          hours: data.hours as Prisma.InputJsonValue | undefined,
-        };
-        return prisma.restaurant.upsert({
-          where: { yelpBusinessId: data.yelpBusinessId },
-          create: row,
-          update: row,
+      async (tx) => {
+        const ids: string[] = [];
+        for (const { data } of batch) {
+          const row = {
+            ...data,
+            attributes: data.attributes as Prisma.InputJsonValue,
+            hours: data.hours as Prisma.InputJsonValue | undefined,
+          };
+          const saved = await tx.restaurant.upsert({
+            where: { yelpBusinessId: data.yelpBusinessId },
+            create: row,
+            update: row,
+            select: { id: true },
+          });
+          ids.push(saved.id);
+        }
+        const categoryIds = await ensureTaxonomy(
+          tx,
+          'category',
+          batch.flatMap((b) => b.taxonomy.categories),
+        );
+        const cuisineIds = await ensureTaxonomy(
+          tx,
+          'cuisine',
+          batch.flatMap((b) => b.taxonomy.cuisines),
+        );
+        await tx.restaurantCategory.deleteMany({
+          where: { restaurantId: { in: ids } },
         });
-      }),
+        await tx.restaurantCuisine.deleteMany({
+          where: { restaurantId: { in: ids } },
+        });
+        await tx.restaurantCategory.createMany({
+          data: batch.flatMap((b, i) =>
+            [...normaliseNames(b.taxonomy.categories).keys()].flatMap(
+              (slug) => {
+                const categoryId = categoryIds.get(slug);
+                return categoryId ? [{ restaurantId: ids[i], categoryId }] : [];
+              },
+            ),
+          ),
+          skipDuplicates: true,
+        });
+        await tx.restaurantCuisine.createMany({
+          data: batch.flatMap((b, i) =>
+            [...normaliseNames(b.taxonomy.cuisines).keys()].flatMap((slug) => {
+              const cuisineId = cuisineIds.get(slug);
+              return cuisineId ? [{ restaurantId: ids[i], cuisineId }] : [];
+            }),
+          ),
+          skipDuplicates: true,
+        });
+      },
+      { timeout: 120_000 },
     );
     imported += batch.length;
     batch = [];
@@ -99,7 +150,10 @@ async function main(): Promise<void> {
         skipped += 1;
         continue;
       }
-      batch.push(toRestaurantData(parsed.data));
+      batch.push({
+        data: toRestaurantData(parsed.data),
+        taxonomy: toTaxonomy(parsed.data),
+      });
       if (batch.length >= BATCH_SIZE) await flush();
     }
     await flush();

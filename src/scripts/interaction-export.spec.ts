@@ -8,9 +8,11 @@ const base: InteractionRow = {
   id: 42n,
   userId: '6f1c2b1e-0000-4000-8000-000000000001',
   type: 'CLICK',
-  createdAt: new Date('2026-12-01T10:30:00.000Z'),
-  context: { source: 'recommendation', rank: 3, modelVersion: 'v20261226' },
+  occurredAt: new Date('2026-12-01T10:30:00.000Z'),
+  position: 4,
+  context: null,
   restaurant: { yelpBusinessId: 'abc123' },
+  request: { modelVersion: { version: 'v20261226' } },
 };
 
 describe('interaction export', () => {
@@ -41,17 +43,25 @@ describe('interaction export', () => {
     });
   });
 
-  it('tolerates missing or malformed context', () => {
-    for (const context of [
-      null,
-      'x',
-      [1],
-      { rank: -1, modelVersion: 7 },
-      { rank: 1.5 },
-    ]) {
-      const out = toAppEvent({ ...base, context });
+  it('has no rank or model outside a recommendation list', () => {
+    for (const context of [null, 'x', [1], { modelVersion: 7 }]) {
+      const out = toAppEvent({
+        ...base,
+        position: null,
+        request: null,
+        context,
+      });
       expect(out).toMatchObject({ rank: null, model_version: null });
     }
+  });
+
+  it('reads the model version of rows logged before request tracking', () => {
+    const out = toAppEvent({
+      ...base,
+      request: null,
+      context: { modelVersion: 'v-legacy' },
+    });
+    expect(out).toMatchObject({ model_version: 'v-legacy' });
   });
 
   it('keeps ids beyond the safe integer range exact', () => {

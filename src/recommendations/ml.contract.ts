@@ -63,7 +63,17 @@ export const mlRecommendResponseSchema = z.object({
     z.object({
       business_id: z.string(),
       score: z.number(),
-      reason: z.string().optional(),
+      reason: z
+        .string()
+        .nullish()
+        .transform((v) => v ?? undefined),
+      // Candidate source that contributed most (content, collaborative,
+      // matrix_factorization, popularity, geographic, similarity). Optional, so
+      // an older ML service still satisfies the contract.
+      source: z
+        .string()
+        .nullish()
+        .transform((v) => v ?? undefined),
     }),
   ),
 });

@@ -57,6 +57,11 @@ export function matchesFilter(
   return true;
 }
 
+/** Categories and cuisines of a record: rows in Category / Cuisine plus join tables. */
+export function toTaxonomy(record: CatalogRecord) {
+  return { categories: record.categories, cuisines: record.cuisines };
+}
+
 /** Maps a catalog record to Restaurant columns. yelpBusinessId is the join key with the models. */
 export function toRestaurantData(record: CatalogRecord) {
   const hasStars = record.stars !== null;
@@ -69,9 +74,8 @@ export function toRestaurantData(record: CatalogRecord) {
     postalCode: record.postal_code?.trim() || null,
     latitude: record.latitude,
     longitude: record.longitude,
-    categories: record.categories,
     priceLevel: record.price_range,
-    attributes: { ...record.attributes, cuisines: record.cuisines },
+    attributes: record.attributes,
     hours: record.hours ?? undefined,
     isOpen: record.is_open,
     yelpStars: hasStars ? record.stars : null,

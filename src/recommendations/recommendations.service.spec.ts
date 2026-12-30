@@ -1,9 +1,16 @@
+import { BadRequestException, NotFoundException } from '@nestjs/common';
+import type { Cache } from '@nestjs/cache-manager';
 import type { InteractionsService } from '../interactions/interactions.service.js';
 import type { PreferencesService } from '../preferences/preferences.service.js';
-import type { PrismaService } from '../prisma/prisma.service.js';
+import type { SummaryRow } from '../restaurants/restaurant.view.js';
+import type { RestaurantsRepository } from '../restaurants/restaurants.repository.js';
 import { MlClient, MlUnavailableError } from './ml.client.js';
 import type { PopularityService } from './popularity.service.js';
-import { RecommendationsService } from './recommendations.service.js';
+import type { RecommendationLogRepository } from './recommendation-log.repository.js';
+import {
+  RecommendationsService,
+  toCandidateSource,
+} from './recommendations.service.js';
 
 // A tiny catalog around Philadelphia City Hall (39.9526, -75.1652).
 const base = {
@@ -11,6 +18,7 @@ const base = {
   city: 'Philadelphia',
   state: 'PA',
   postalCode: null,
+  location: null,
   priceLevel: 2,
   attributes: null,
   hours: null,
@@ -18,10 +26,14 @@ const base = {
   yelpReviewCount: 100,
   ratingSum: 0,
   ratingCount: 0,
+  ratingAvg: 4,
+  deletedAt: null,
   createdAt: new Date(),
   updatedAt: new Date(),
+  categories: [{ category: { name: 'Restaurants' } }],
 };
-const catalog = [
+const thai = [{ cuisine: { name: 'Thai' } }];
+const catalog: SummaryRow[] = [
   {
     ...base,
     id: 'near-thai',
@@ -29,7 +41,7 @@ const catalog = [
     name: 'Near Thai',
     latitude: 39.953,
     longitude: -75.165,
-    categories: ['Thai'],
+    cuisines: thai,
     isOpen: true,
   },
   {
@@ -39,7 +51,7 @@ const catalog = [
     name: 'Closed',
     latitude: 39.953,
     longitude: -75.165,
-    categories: ['Thai'],
+    cuisines: thai,
     isOpen: false,
   },
   {
@@ -49,7 +61,7 @@ const catalog = [
     name: 'Far (Pittsburgh)',
     latitude: 40.44,
     longitude: -79.99,
-    categories: ['Thai'],
+    cuisines: thai,
     isOpen: true,
   },
   {
@@ -59,7 +71,7 @@ const catalog = [
     name: 'Dismissed',
     latitude: 39.953,
     longitude: -75.165,
-    categories: ['Thai'],
+    cuisines: thai,
     isOpen: true,
   },
   {
@@ -69,39 +81,27 @@ const catalog = [
     name: 'Popular',
     latitude: 39.954,
     longitude: -75.166,
-    categories: ['Pizza'],
+    cuisines: [{ cuisine: { name: 'Pizza' } }],
     isOpen: true,
   },
 ];
 
-type Where = {
-  id?: { in: string[] };
-  yelpBusinessId?: { in?: string[]; not?: null };
-};
-
-// Supports the two filter shapes the service uses: { in: [...] } and { not: null }.
-function matchesYelpId(
-  filter: Where['yelpBusinessId'],
-  value: string | null,
-): boolean {
-  if (!filter) return true;
-  if (filter.in && !filter.in.includes(value as string)) return false;
-  if ('not' in filter && filter.not === null && value === null) return false;
-  return true;
-}
-
 function setup(ml: Partial<MlClient>) {
-  const prisma = {
-    restaurant: {
-      findMany: vi.fn(async ({ where }: { where: Where }) =>
-        catalog.filter(
-          (r) =>
-            (!where.id || where.id.in.includes(r.id)) &&
-            matchesYelpId(where.yelpBusinessId, r.yelpBusinessId),
+  const restaurants = {
+    findManyOrdered: vi.fn(async (ids: string[]) =>
+      ids.flatMap((id) => catalog.find((r) => r.id === id) ?? []),
+    ),
+    idsByYelpId: vi.fn(
+      async (yelpIds: string[]) =>
+        new Map(
+          catalog
+            .filter((r) => yelpIds.includes(r.yelpBusinessId as string))
+            .map((r) => [r.yelpBusinessId as string, r.id]),
         ),
-      ),
-      findUnique: vi.fn(),
-    },
+    ),
+    findById: vi.fn(
+      async (id: string) => catalog.find((r) => r.id === id) ?? null,
+    ),
   };
   const popularity = {
     top: vi.fn().mockResolvedValue([{ id: 'popular', score: 4.1 }]),
@@ -121,14 +121,27 @@ function setup(ml: Partial<MlClient>) {
     recent: vi.fn().mockResolvedValue([]),
     excludedRestaurantIds: vi.fn().mockResolvedValue(['dismissed']),
   };
+  const log = {
+    record: vi.fn(),
+    findOwnedRequest: vi.fn(),
+    saveFeedback: vi.fn(),
+    history: vi.fn(),
+  };
+  const store = new Map<string, unknown>();
+  const cache = {
+    get: vi.fn(async (k: string) => store.get(k)),
+    set: vi.fn(async (k: string, v: unknown) => void store.set(k, v)),
+  };
   const service = new RecommendationsService(
-    prisma as unknown as PrismaService,
+    restaurants as unknown as RestaurantsRepository,
     ml as MlClient,
     popularity as unknown as PopularityService,
     preferences as unknown as PreferencesService,
     interactions as unknown as InteractionsService,
+    log as unknown as RecommendationLogRepository,
+    cache as unknown as Cache,
   );
-  return { service, popularity };
+  return { service, popularity, log, cache };
 }
 
 describe('RecommendationsService.feed', () => {
@@ -144,18 +157,49 @@ describe('RecommendationsService.feed', () => {
       ].map((business_id, i) => ({
         business_id,
         score: 1 - i * 0.1,
+        source: 'matrix_factorization',
       })),
     });
-    const { service, popularity } = setup({ recommend });
+    const { service, popularity, log } = setup({ recommend });
 
     const result = await service.feed('user-1', { k: 2 });
 
     expect(
-      result.items.map((item) => [item.restaurant.id, item.source]),
+      result.items.map((item) => [
+        item.position,
+        item.restaurant.id,
+        item.source,
+      ]),
     ).toEqual([
-      ['near-thai', 'ml'],
-      ['popular', 'popularity'],
+      [1, 'near-thai', 'MATRIX_FACTORIZATION'],
+      [2, 'popular', 'POPULARITY_FALLBACK'],
     ]);
+    // Exactly what was served is logged under the returned requestId.
+    const logged = log.record.mock.calls[0][0];
+    expect(logged).toMatchObject({
+      id: result.requestId,
+      userId: 'user-1',
+      kind: 'PERSONALIZED',
+      modelVersion: 'hybrid-v1',
+      fallback: true,
+      usedLocation: true,
+      radiusKm: 5,
+    });
+    expect(logged.items).toEqual([
+      {
+        restaurantId: 'near-thai',
+        position: 1,
+        score: 1 - 3 * 0.1,
+        source: 'MATRIX_FACTORIZATION',
+      },
+      {
+        restaurantId: 'popular',
+        position: 2,
+        score: 4.1,
+        source: 'POPULARITY_FALLBACK',
+      },
+    ]);
+    expect(logged).not.toHaveProperty('latitude');
     expect(result.modelVersion).toBe('hybrid-v1');
     expect(result.fallback).toBe(true);
     // Dismissed restaurants are excluded on both sides of the call.
@@ -200,11 +244,11 @@ describe('RecommendationsService.feed', () => {
     const result = await service.feed('user-1', { k: 1 });
 
     expect(result.items).toHaveLength(1);
-    expect(result.items[0].source).toBe('popularity');
+    expect(result.items[0].source).toBe('POPULARITY_FALLBACK');
     expect(result.modelVersion).toBeNull();
     // Cold start / fallback uses the onboarding cuisines and home location.
     expect(popularity.top.mock.calls[0][0]).toMatchObject({
-      categories: ['Thai'],
+      cuisines: ['Thai'],
       near: { lat: 39.9526, lng: -75.1652, radiusMeters: 5000 },
     });
   });
@@ -215,5 +259,79 @@ describe('RecommendationsService.feed', () => {
     await expect(service.feed('user-1', { k: 1 })).rejects.toBeInstanceOf(
       TypeError,
     );
+  });
+});
+
+describe('candidate sources', () => {
+  it('maps the ML vocabulary and never fails on an unknown or missing source', () => {
+    expect(toCandidateSource('collaborative')).toBe('COLLABORATIVE');
+    expect(toCandidateSource('similarity')).toBe('SIMILARITY');
+    expect(toCandidateSource('something-new')).toBe('UNKNOWN');
+    expect(toCandidateSource(undefined)).toBe('UNKNOWN');
+  });
+});
+
+describe('RecommendationsService.similar', () => {
+  it('caches the ML similar list and attributes the log to a signed-in caller', async () => {
+    const similar = vi.fn().mockResolvedValue({
+      model_version: 'hybrid-v1',
+      items: [{ business_id: 'y-near-thai', score: 0.9, source: 'similarity' }],
+    });
+    const { service, log } = setup({ similar });
+    await service.similar('popular', 1, 'user-9');
+    await service.similar('popular', 1);
+    expect(similar).toHaveBeenCalledTimes(1); // second call served from the cache
+    expect(log.record.mock.calls[0][0]).toMatchObject({
+      kind: 'SIMILAR',
+      userId: 'user-9',
+      seedRestaurantId: 'popular',
+    });
+    expect(log.record.mock.calls[1][0].userId).toBeNull();
+  });
+});
+
+describe('RecommendationsService.feedback', () => {
+  it("only accepts feedback on items of the user's own lists", async () => {
+    const { service, log } = setup({});
+    log.findOwnedRequest.mockResolvedValueOnce(null);
+    await expect(
+      service.feedback('u1', 'req', {
+        restaurantId: 'near-thai',
+        type: 'LIKE',
+      }),
+    ).rejects.toBeInstanceOf(NotFoundException);
+
+    log.findOwnedRequest.mockResolvedValueOnce({
+      id: 'req',
+      impressions: [{ restaurantId: 'near-thai' }],
+    });
+    await expect(
+      service.feedback('u1', 'req', { restaurantId: 'popular', type: 'LIKE' }),
+    ).rejects.toBeInstanceOf(BadRequestException);
+  });
+
+  it('stores feedback for a served item', async () => {
+    const { service, log } = setup({});
+    log.findOwnedRequest.mockResolvedValue({
+      id: 'req',
+      impressions: [{ restaurantId: 'near-thai' }],
+    });
+    log.saveFeedback.mockResolvedValue({
+      restaurantId: 'near-thai',
+      type: 'NOT_INTERESTED',
+      comment: null,
+      updatedAt: new Date(),
+    });
+    const out = await service.feedback('u1', 'req', {
+      restaurantId: 'near-thai',
+      type: 'NOT_INTERESTED',
+    });
+    expect(out).toMatchObject({ requestId: 'req', type: 'NOT_INTERESTED' });
+    expect(log.saveFeedback).toHaveBeenCalledWith({
+      requestId: 'req',
+      userId: 'u1',
+      restaurantId: 'near-thai',
+      type: 'NOT_INTERESTED',
+    });
   });
 });

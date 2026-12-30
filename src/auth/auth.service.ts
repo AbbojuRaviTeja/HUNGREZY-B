@@ -9,6 +9,16 @@ import { JwtService } from '@nestjs/jwt';
 import { randomUUID } from 'node:crypto';
 import type { Env } from '../config/env.js';
 import { Prisma, type Role, type User } from '../generated/prisma/client.js';
+
+/** A user row with the profile fields the API shows. */
+export type UserWithProfile = User & {
+  profile: { displayName: string } | null;
+};
+
+/** Include this on every user query whose result goes through toPublicUser. */
+export const withProfile = {
+  profile: { select: { displayName: true } },
+} as const;
 import { PrismaService } from '../prisma/prisma.service.js';
 import type { LoginInput, RegisterInput } from './auth.schemas.js';
 import { PasswordService } from './password.service.js';
@@ -35,11 +45,11 @@ export interface AuthResult {
   refreshToken: string;
 }
 
-export function toPublicUser(user: User): PublicUser {
+export function toPublicUser(user: UserWithProfile): PublicUser {
   return {
     id: user.id,
     email: user.email,
-    displayName: user.displayName,
+    displayName: user.profile?.displayName ?? '',
     role: user.role,
     createdAt: user.createdAt,
   };
@@ -60,11 +70,13 @@ export class AuthService {
     const passwordHash = await this.passwords.hash(input.password);
     try {
       const user = await this.prisma.user.create({
+        // Account and profile in one nested write (one transaction).
         data: {
           email: input.email,
           passwordHash,
-          displayName: input.displayName,
+          profile: { create: { displayName: input.displayName } },
         },
+        include: withProfile,
       });
       return this.issueTokens(user, randomUUID());
     } catch (error) {
@@ -81,6 +93,7 @@ export class AuthService {
   async login(input: LoginInput): Promise<AuthResult> {
     const user = await this.prisma.user.findUnique({
       where: { email: input.email },
+      include: withProfile,
     });
     const valid = await this.passwords.verify(
       user?.passwordHash ?? null,
@@ -101,7 +114,7 @@ export class AuthService {
   async refresh(refreshToken: string): Promise<AuthResult> {
     const stored = await this.prisma.refreshToken.findUnique({
       where: { tokenHash: hashRefreshToken(refreshToken) },
-      include: { user: true },
+      include: { user: { include: withProfile } },
     });
     if (!stored) throw new UnauthorizedException('Invalid refresh token');
 
@@ -148,7 +161,10 @@ export class AuthService {
     });
   }
 
-  private async issueTokens(user: User, familyId: string): Promise<AuthResult> {
+  private async issueTokens(
+    user: UserWithProfile,
+    familyId: string,
+  ): Promise<AuthResult> {
     const accessTtl = this.config.get('JWT_ACCESS_TTL_SECONDS', {
       infer: true,
     });

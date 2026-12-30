@@ -2,6 +2,7 @@ import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { z } from 'zod';
 import type { Env } from '../config/env.js';
+import { currentRequestId } from '../common/request-context.js';
 import {
   type MlRecommendRequest,
   type MlRecommendResponse,
@@ -72,11 +73,16 @@ export class MlClient {
     schema: S,
     init: Omit<RequestInit, 'headers'> & { headers?: Record<string, string> },
   ): Promise<z.infer<S>> {
+    const requestId = currentRequestId();
     let response: Response;
     try {
       response = await fetch(`${this.baseUrl}${path}`, {
         ...init,
-        headers: { ...this.authHeaders, ...init.headers },
+        headers: {
+          ...this.authHeaders,
+          ...(requestId && { 'x-request-id': requestId }),
+          ...init.headers,
+        },
         signal: AbortSignal.timeout(this.timeoutMs),
       });
     } catch (error) {

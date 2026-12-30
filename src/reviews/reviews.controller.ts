@@ -8,6 +8,7 @@ import {
   Param,
   Patch,
   Post,
+  Put,
   Query,
 } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
@@ -18,9 +19,11 @@ import { uuidSchema } from '../restaurants/restaurants.schemas.js';
 import {
   type CreateReviewInput,
   type ListReviewsQuery,
+  type RateInput,
   type UpdateReviewInput,
   createReviewSchema,
   listReviewsQuerySchema,
+  rateSchema,
   updateReviewSchema,
 } from './reviews.schemas.js';
 import { type ReviewView, ReviewsService } from './reviews.service.js';
@@ -49,6 +52,18 @@ export class ReviewsController {
     @Body({ schema: createReviewSchema }) body: CreateReviewInput,
   ): Promise<ReviewView> {
     return this.reviews.create(user, restaurantId, body);
+  }
+
+  /** Submit or change a star rating (creates a review without text if needed). */
+  @Put('restaurants/:id/rating')
+  @ApiBearerAuth()
+  @ApiZodBody(rateSchema)
+  rate(
+    @CurrentUser() user: AuthUser,
+    @Param('id', { schema: uuidSchema }) restaurantId: string,
+    @Body({ schema: rateSchema }) body: RateInput,
+  ): Promise<ReviewView> {
+    return this.reviews.rate(user, restaurantId, body);
   }
 
   @Get('users/me/reviews')

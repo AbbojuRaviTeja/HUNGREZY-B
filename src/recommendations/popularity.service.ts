@@ -11,7 +11,8 @@ import { PrismaService } from '../prisma/prisma.service.js';
 export const BAYESIAN_PRIOR_WEIGHT = 20;
 
 export interface PopularityFilter {
-  categories: string[];
+  /** Cuisine names; empty = any cuisine. */
+  cuisines: string[];
   near?: { lat: number; lng: number; radiusMeters: number };
   excludeIds: string[];
   limit: number;
@@ -30,7 +31,7 @@ export class PopularityService {
     const rows = await this.prisma.$queryRawTyped(
       popularRestaurants(
         BAYESIAN_PRIOR_WEIGHT,
-        filter.categories,
+        filter.cuisines,
         filter.near?.lat ?? null,
         filter.near?.lng ?? null,
         filter.near?.radiusMeters ?? null,

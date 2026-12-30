@@ -27,6 +27,12 @@ export const envSchema = z.object({
       .min(16, 'ML_SERVICE_TOKEN must be at least 16 characters')
       .optional(),
   ),
+  // Shared response cache. Unset: in-process memory (one instance only).
+  REDIS_URL: z.preprocess(
+    (value) => (value === '' ? undefined : value),
+    z.url({ protocol: /^rediss?$/ }).optional(),
+  ),
+  CACHE_TTL_SECONDS: z.coerce.number().int().positive().default(300),
   CORS_ORIGINS: z
     .string()
     .default('')

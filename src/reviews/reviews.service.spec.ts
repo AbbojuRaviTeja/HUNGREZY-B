@@ -2,6 +2,7 @@ import { ConflictException, ForbiddenException } from '@nestjs/common';
 import type { AuthUser } from '../common/decorators.js';
 import { Prisma } from '../generated/prisma/client.js';
 import type { PrismaService } from '../prisma/prisma.service.js';
+import type { RestaurantsService } from '../restaurants/restaurants.service.js';
 import { ReviewsService } from './reviews.service.js';
 
 const author: AuthUser = { id: 'u1', email: 'a@b.test', role: 'USER' };
@@ -25,7 +26,7 @@ function setup() {
         ...existing,
         createdAt: new Date(),
         updatedAt: new Date(),
-        user: { id: 'u1', displayName: 'A' },
+        user: { id: 'u1', profile: { displayName: 'A' } },
       }),
       updateMany: vi.fn().mockResolvedValue({ count: 1 }),
       deleteMany: vi.fn().mockResolvedValue({ count: 1 }),
@@ -37,25 +38,32 @@ function setup() {
   const prisma = {
     $transaction: vi.fn((fn: (t: typeof tx) => unknown) => fn(tx)),
   };
+  const restaurants = { invalidate: vi.fn() };
   return {
-    service: new ReviewsService(prisma as unknown as PrismaService),
+    service: new ReviewsService(
+      prisma as unknown as PrismaService,
+      restaurants as unknown as RestaurantsService,
+    ),
     tx,
+    restaurants,
   };
 }
 
 describe('ReviewsService', () => {
   it('create adds the rating to the aggregate and logs a REVIEW interaction', async () => {
-    const { service, tx } = setup();
+    const { service, tx, restaurants } = setup();
     tx.review.create.mockResolvedValue({
       ...existing,
       rating: 4,
-      user: { id: 'u1', displayName: 'A' },
+      user: { id: 'u1', profile: { displayName: 'A' } },
     });
 
-    await service.create(author, 'rest1', { rating: 4 });
+    const view = await service.create(author, 'rest1', { rating: 4 });
+    expect(view.author).toEqual({ id: 'u1', displayName: 'A' });
+    expect(restaurants.invalidate).toHaveBeenCalledWith('rest1');
 
     expect(tx.restaurant.update).toHaveBeenCalledWith({
-      where: { id: 'rest1' },
+      where: { id: 'rest1', deletedAt: null },
       data: { ratingSum: { increment: 4 }, ratingCount: { increment: 1 } },
     });
     expect(tx.interaction.create.mock.calls[0][0].data.type).toBe('REVIEW');
@@ -119,5 +127,33 @@ describe('ReviewsService', () => {
     await expect(service.remove(other, 'r1')).rejects.toBeInstanceOf(
       ForbiddenException,
     );
+  });
+
+  it('rate creates a text-less review the first time and logs RATING with its value', async () => {
+    const { service, tx } = setup();
+    tx.review.findUnique.mockResolvedValueOnce(null);
+    await service.rate(author, 'rest1', { rating: 4 });
+    expect(tx.review.create.mock.calls[0][0].data).toEqual({
+      userId: 'u1',
+      restaurantId: 'rest1',
+      rating: 4,
+    });
+    expect(tx.restaurant.update.mock.calls[0][0].data).toEqual({
+      ratingSum: { increment: 4 },
+      ratingCount: { increment: 1 },
+    });
+    expect(tx.interaction.create.mock.calls[0][0].data).toMatchObject({
+      type: 'RATING',
+      value: 4,
+    });
+  });
+
+  it('rate changes an existing rating by its delta only (3 -> 1 subtracts 2)', async () => {
+    const { service, tx } = setup();
+    await service.rate(author, 'rest1', { rating: 1 });
+    expect(tx.review.create).not.toHaveBeenCalled();
+    expect(tx.restaurant.update.mock.calls[0][0].data).toEqual({
+      ratingSum: { increment: -2 },
+    });
   });
 });

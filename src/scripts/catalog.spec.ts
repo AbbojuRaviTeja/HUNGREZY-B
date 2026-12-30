@@ -2,6 +2,7 @@ import {
   catalogRecordSchema,
   matchesFilter,
   toRestaurantData,
+  toTaxonomy,
 } from './catalog.js';
 
 // The shape written by HUNGREZY-ML's export_catalog (synthetic values).
@@ -59,6 +60,10 @@ describe('catalog import', () => {
       delivery: true,
       wifi: 'no',
       alcohol: null,
+    });
+    expect(data).not.toHaveProperty('categories');
+    expect(toTaxonomy(catalogRecordSchema.parse(line))).toEqual({
+      categories: ['Restaurants', 'Cheesesteaks', 'Sandwiches'],
       cuisines: ['Cheesesteaks', 'Sandwiches'],
     });
   });

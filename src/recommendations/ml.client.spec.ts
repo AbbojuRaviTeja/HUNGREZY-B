@@ -1,6 +1,7 @@
 import type { ConfigService } from '@nestjs/config';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { Env } from '../config/env.js';
+import { requestContext } from '../common/request-context.js';
 import { MlClient, MlUnavailableError } from './ml.client.js';
 
 const body = { model_version: 'v1', strategy: 'personalized', items: [] };
@@ -60,6 +61,14 @@ describe('MlClient', () => {
     const fetchMock = stubFetch(Response.json(body));
     await client().similar('b1', 5);
     expect(headersOf(fetchMock)).not.toHaveProperty('authorization');
+  });
+
+  it('forwards the incoming request id, so one id spans both services', async () => {
+    const fetchMock = stubFetch(Response.json(body));
+    await requestContext.run({ requestId: 'req-42' }, () =>
+      client().similar('b1', 5),
+    );
+    expect(headersOf(fetchMock)).toEqual({ 'x-request-id': 'req-42' });
   });
 
   it('treats a rejected token as the service being unavailable', async () => {

@@ -1,6 +1,9 @@
-// HUNGREZY data model.
-// CRUD goes through the Prisma client; PostGIS queries go through TypedSQL
-// files in prisma/sql (see src/restaurants and src/recommendations).
+// HUNGREZY data model. Design notes, ER diagram and query plans: docs/database.md.
+//
+// CRUD goes through the Prisma client; PostGIS and other hand-tuned queries go
+// through TypedSQL files in prisma/sql. Rules Prisma cannot express (CHECK
+// constraints, triggers, partial indexes, extensions) are hand-written at the
+// end of the migration that introduces them.
 
 generator client {
   provider        = "prisma-client"
@@ -18,44 +21,105 @@ enum Role {
   ADMIN
 }
 
+/// Implicit and explicit feedback events. Only live app activity is stored
+/// here; offline historical Yelp reviews never enter this table (they live in
+/// the ML pipeline and as the yelp* aggregates on Restaurant).
 enum InteractionType {
-  IMPRESSION // a restaurant was shown (e.g. in a recommendation list)
+  IMPRESSION // a restaurant was actually rendered on the user's screen
   VIEW // details page opened
   CLICK // clicked from a list
   SAVE
   UNSAVE
-  DISMISS // "not interested"
-  REVIEW
+  VISIT // the user says they went there
+  RATING // star rating; the value is in Interaction.value
+  REVIEW // written review (the review itself is in Review)
+  DISMISS // "not interested": the only explicit negative
+  SHARE
 }
 
+/// Where in the app an interaction happened.
+enum Surface {
+  RECOMMENDATION
+  SIMILAR
+  SEARCH
+  NEARBY
+  SAVED
+  DETAIL
+}
+
+enum RecommendationKind {
+  PERSONALIZED
+  SIMILAR
+}
+
+/// Which candidate generator produced a recommended item.
+enum CandidateSource {
+  CONTENT
+  COLLABORATIVE
+  MATRIX_FACTORIZATION
+  POPULARITY
+  GEOGRAPHIC
+  SIMILARITY
+  POPULARITY_FALLBACK // served by the backend because the ML service was down or short
+  UNKNOWN
+}
+
+enum FeedbackType {
+  LIKE
+  DISLIKE
+  NOT_INTERESTED
+  ALREADY_VISITED
+  TOO_FAR
+  TOO_EXPENSIVE
+}
+
+// ------------------------------------------------------------------ users
+
+/// Account and credentials only. Public-facing data lives in UserProfile.
+/// Users are hard-deleted (right to erasure): personal rows cascade, and
+/// recommendation logs keep their rows with userId set to NULL.
 model User {
   id           String   @id @default(uuid()) @db.Uuid
   email        String   @unique
   passwordHash String
-  displayName  String
   role         Role     @default(USER)
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
-  preference    UserPreference?
-  refreshTokens RefreshToken[]
-  reviews       Review[]
-  saved         SavedRestaurant[]
-  interactions  Interaction[]
+  profile                UserProfile?
+  preference             UserPreference?
+  refreshTokens          RefreshToken[]
+  reviews                Review[]
+  saved                  SavedRestaurant[]
+  interactions           Interaction[]
+  recommendationRequests RecommendationRequest[]
+  feedback               RecommendationFeedback[]
+}
+
+/// One-to-one with User (shared primary key).
+model UserProfile {
+  userId      String   @id @db.Uuid
+  displayName String
+  bio         String?
+  avatarUrl   String?
+  homeCity    String?
+  updatedAt   DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 }
 
 // Opaque refresh tokens, stored hashed. Each login starts a family; every
 // refresh rotates the token. Presenting a token that was already rotated means
 // it leaked, so the whole family is revoked (reuse detection).
 model RefreshToken {
-  id         String    @id @default(uuid()) @db.Uuid
-  userId     String    @db.Uuid
-  familyId   String    @db.Uuid
-  tokenHash  String    @unique
-  expiresAt  DateTime
-  revokedAt  DateTime?
-  rotatedAt  DateTime?
-  createdAt  DateTime  @default(now())
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @db.Uuid
+  familyId  String    @db.Uuid
+  tokenHash String    @unique
+  expiresAt DateTime
+  revokedAt DateTime?
+  rotatedAt DateTime?
+  createdAt DateTime  @default(now())
 
   user User @relation(fields: [userId], references: [id], onDelete: Cascade)
 
@@ -63,24 +127,42 @@ model RefreshToken {
   @@index([familyId])
 }
 
-// Onboarding answers. They feed the cold-start recommender until the user has
-// enough interactions of their own.
+/// Onboarding answers and budget/location preferences. They feed the
+/// cold-start recommender until the user has interactions of their own.
+/// priceLevels and dietary stay arrays on purpose: closed value lists with no
+/// attributes of their own, never joined (checked in the migration).
 model UserPreference {
   userId        String   @id @db.Uuid
-  cuisines      String[]
-  priceLevels   Int[] // Yelp RestaurantsPriceRange2: 1..4
+  priceLevels   Int[] // budget: Yelp RestaurantsPriceRange2, 1..4
   dietary       String[]
   homeLatitude  Float?
   homeLongitude Float?
   maxDistanceKm Float    @default(10)
   updatedAt     DateTime @updatedAt
 
-  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  user     User                    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  cuisines UserCuisinePreference[]
 }
 
+/// Many-to-many: preferred cuisines reference the shared Cuisine table.
+model UserCuisinePreference {
+  userId    String @db.Uuid
+  cuisineId Int
+
+  preference UserPreference @relation(fields: [userId], references: [userId], onDelete: Cascade)
+  cuisine    Cuisine        @relation(fields: [cuisineId], references: [id], onDelete: Cascade)
+
+  @@id([userId, cuisineId])
+  @@index([cuisineId])
+}
+
+// ------------------------------------------------------------------ restaurants
+
+/// Soft-deleted (deletedAt): reviews, saves, interactions and recommendation
+/// logs reference restaurants, and the ML training history must keep them.
 model Restaurant {
-  id             String   @id @default(uuid()) @db.Uuid
-  yelpBusinessId String?  @unique // join key with the ML models
+  id             String    @id @default(uuid()) @db.Uuid
+  yelpBusinessId String?   @unique // join key with the ML models
   name           String
   address        String?
   city           String
@@ -88,37 +170,125 @@ model Restaurant {
   postalCode     String?
   latitude       Float
   longitude      Float
-  // Kept in sync with latitude/longitude by a trigger (see the first migration),
-  // so the Prisma client never has to write a PostGIS type.
+  // Kept in sync with latitude/longitude by a trigger (first migration), so
+  // the Prisma client never has to write a PostGIS type.
   location       Unsupported("geography(Point, 4326)")?
-  categories     String[]
   priceLevel     Int?
   attributes     Json?
   hours          Json?
-  isOpen         Boolean  @default(true)
-  // Imported Yelp aggregates, kept apart from HUNGREZY's own reviews.
+  isOpen         Boolean   @default(true) // business status, from the catalog
+  // Imported Yelp aggregates: historical offline data, kept apart from
+  // HUNGREZY's own reviews.
   yelpStars       Float?
-  yelpReviewCount Int     @default(0)
+  yelpReviewCount Int       @default(0)
   // HUNGREZY's own reviews, maintained transactionally by ReviewsService.
-  ratingSum      Int      @default(0)
-  ratingCount    Int      @default(0)
-  createdAt      DateTime @default(now())
-  updatedAt      DateTime @updatedAt
+  ratingSum      Int       @default(0)
+  ratingCount    Int       @default(0)
+  // Combined average of both, maintained by a trigger (filter/sort column).
+  ratingAvg      Float?
+  deletedAt      DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
 
-  reviews      Review[]
-  savedBy      SavedRestaurant[]
-  interactions Interaction[]
+  categories      RestaurantCategory[]
+  cuisines        RestaurantCuisine[]
+  menus           Menu[]
+  reviews         Review[]
+  savedBy         SavedRestaurant[]
+  interactions    Interaction[]
+  impressions     RecommendationImpression[]
+  feedback        RecommendationFeedback[]
+  seedOfRequests  RecommendationRequest[]
 
   @@index([location], type: Gist)
   @@index([city])
-  @@index([categories], type: Gin)
+  @@index([ratingAvg(sort: Desc), id])
+  @@index([yelpReviewCount(sort: Desc), id])
+  @@index([name(ops: raw("gin_trgm_ops"))], type: Gin)
+}
+
+/// Yelp categories ("Restaurants", "Nightlife", "Pizza", ...).
+model Category {
+  id   Int    @id @default(autoincrement())
+  name String @unique
+  slug String @unique
+
+  restaurants RestaurantCategory[]
+}
+
+model RestaurantCategory {
+  restaurantId String @db.Uuid
+  categoryId   Int
+
+  restaurant Restaurant @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  category   Category   @relation(fields: [categoryId], references: [id], onDelete: Cascade)
+
+  @@id([restaurantId, categoryId])
+  @@index([categoryId])
+}
+
+/// Cuisines: the food-type subset of categories that the ML pipeline
+/// recognises ("Pizza", "Sushi Bars", ...). Shared by restaurants and user
+/// preferences.
+model Cuisine {
+  id   Int    @id @default(autoincrement())
+  name String @unique
+  slug String @unique
+
+  restaurants RestaurantCuisine[]
+  preferredBy UserCuisinePreference[]
+}
+
+model RestaurantCuisine {
+  restaurantId String @db.Uuid
+  cuisineId    Int
+
+  restaurant Restaurant @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  cuisine    Cuisine    @relation(fields: [cuisineId], references: [id], onDelete: Cascade)
+
+  @@id([restaurantId, cuisineId])
+  @@index([cuisineId])
+}
+
+model Menu {
+  id           String   @id @default(uuid()) @db.Uuid
+  restaurantId String   @db.Uuid
+  name         String // "Lunch", "Dinner", "Drinks"
+  description  String?
+  position     Int      @default(0)
+  isActive     Boolean  @default(true)
+  createdAt    DateTime @default(now())
+  updatedAt    DateTime @updatedAt
+
+  restaurant Restaurant @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  items      MenuItem[]
+
+  @@unique([restaurantId, name])
+}
+
+model MenuItem {
+  id          String   @id @default(uuid()) @db.Uuid
+  menuId      String   @db.Uuid
+  name        String
+  description String?
+  priceCents  Int // money as integer cents: no float rounding
+  currency    String   @default("USD") @db.Char(3)
+  dietaryTags String[]
+  isAvailable Boolean  @default(true)
+  position    Int      @default(0)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  menu Menu @relation(fields: [menuId], references: [id], onDelete: Cascade)
+
+  @@index([menuId, position])
 }
 
 model Review {
   id           String   @id @default(uuid()) @db.Uuid
   userId       String   @db.Uuid
   restaurantId String   @db.Uuid
-  rating       Int // 1..5, enforced by a CHECK constraint in the migration
+  rating       Int // 1..5, enforced by a CHECK constraint
   text         String?
   createdAt    DateTime @default(now())
   updatedAt    DateTime @updatedAt
@@ -130,6 +300,7 @@ model Review {
   @@index([restaurantId, createdAt])
 }
 
+/// Many-to-many between users and restaurants, with a payload (createdAt).
 model SavedRestaurant {
   userId       String   @db.Uuid
   restaurantId String   @db.Uuid
@@ -142,21 +313,115 @@ model SavedRestaurant {
   @@index([userId, createdAt])
 }
 
-// Append-only implicit feedback. Absence of a row is NOT a negative signal;
-// only DISMISS is an explicit negative.
+/// Append-only implicit feedback. Absence of a row is NOT a negative signal;
+/// only DISMISS is an explicit negative.
+///
+/// Idempotent ingestion: clients send a clientEventId (UUID) per event, and
+/// (userId, clientEventId) is unique, so a retried batch inserts nothing new.
+/// Server-side events (SAVE, REVIEW, ...) have no clientEventId.
 model Interaction {
-  id           BigInt          @id @default(autoincrement())
-  userId       String          @db.Uuid
-  restaurantId String          @db.Uuid
-  type         InteractionType
-  // e.g. { "source": "recommendation", "rank": 3, "modelVersion": "hybrid-v1" }
-  context      Json?
-  createdAt    DateTime        @default(now())
+  id            BigInt          @id @default(autoincrement())
+  userId        String          @db.Uuid
+  restaurantId  String          @db.Uuid
+  type          InteractionType
+  surface       Surface?
+  requestId     String?         @db.Uuid // the recommendation list it came from
+  position      Int? // 1-based position in that list
+  value         Int? // RATING only: 1..5
+  clientEventId String?         @db.Uuid
+  occurredAt    DateTime        @default(now()) // when it happened (client clock, bounded)
+  createdAt     DateTime        @default(now()) // when the server received it
+  context       Json?
 
-  user       User       @relation(fields: [userId], references: [id], onDelete: Cascade)
-  restaurant Restaurant @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  user       User                   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  restaurant Restaurant             @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+  request    RecommendationRequest? @relation(fields: [requestId], references: [id], onDelete: SetNull)
 
-  @@index([userId, createdAt])
+  @@unique([userId, clientEventId])
+  @@index([userId, occurredAt])
   @@index([restaurantId])
+  @@index([type, occurredAt])
+  @@index([requestId])
+}
+
+// ------------------------------------------------------------------ recommendation tracking
+
+/// A model build that has served recommendations (registered on first sight).
+model ModelVersion {
+  id          Int      @id @default(autoincrement())
+  version     String   @unique
+  firstSeenAt DateTime @default(now())
+  lastSeenAt  DateTime @default(now())
+
+  requests RecommendationRequest[]
+}
+
+/// One served recommendation list. Its id is the requestId returned to the
+/// client and echoed in interaction events. No coordinates are stored: only
+/// whether a location was used and the radius.
+model RecommendationRequest {
+  id               String             @id @db.Uuid
+  userId           String?            @db.Uuid // null: anonymous, or the user was deleted
+  kind             RecommendationKind
+  modelVersionId   Int?
+  seedRestaurantId String?            @db.Uuid // SIMILAR: the restaurant it is similar to
+  k                Int
+  fallback         Boolean // some items came from the popularity fallback
+  usedLocation     Boolean            @default(false)
+  radiusKm         Float?
+  hour             Int?
+  diversity        Float?
+  cuisine          String?
+  latencyMs        Int?
+  createdAt        DateTime           @default(now())
+
+  user         User?                      @relation(fields: [userId], references: [id], onDelete: SetNull)
+  modelVersion ModelVersion?              @relation(fields: [modelVersionId], references: [id], onDelete: SetNull)
+  seed         Restaurant?                @relation(fields: [seedRestaurantId], references: [id], onDelete: SetNull)
+  impressions  RecommendationImpression[]
+  feedback     RecommendationFeedback[]
+  interactions Interaction[]
+
+  @@index([userId, createdAt(sort: Desc), id])
+  @@index([createdAt])
+  @@index([modelVersionId, createdAt])
+}
+
+/// One item of a served list. A row means "served"; exposedAt is set when the
+/// client reports an IMPRESSION for it, i.e. it was actually seen.
+model RecommendationImpression {
+  requestId    String          @db.Uuid
+  position     Int // 1-based
+  restaurantId String          @db.Uuid
+  score        Float
+  source       CandidateSource
+  exposedAt    DateTime?
+
+  request    RecommendationRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  restaurant Restaurant            @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+
+  @@id([requestId, position])
+  @@unique([requestId, restaurantId])
+  @@index([restaurantId])
+}
+
+/// Explicit feedback on one recommended item. One answer per user, request and
+/// restaurant: sending it again updates it (idempotent).
+model RecommendationFeedback {
+  id           String       @id @default(uuid()) @db.Uuid
+  requestId    String       @db.Uuid
+  userId       String       @db.Uuid
+  restaurantId String       @db.Uuid
+  type         FeedbackType
+  comment      String?
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+
+  request    RecommendationRequest @relation(fields: [requestId], references: [id], onDelete: Cascade)
+  user       User                  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  restaurant Restaurant            @relation(fields: [restaurantId], references: [id], onDelete: Cascade)
+
+  @@unique([requestId, userId, restaurantId])
+  @@index([userId, createdAt])
   @@index([type, createdAt])
 }

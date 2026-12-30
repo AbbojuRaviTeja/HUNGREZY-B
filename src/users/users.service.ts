@@ -3,7 +3,11 @@ import {
   NotFoundException,
   UnauthorizedException,
 } from '@nestjs/common';
-import { type PublicUser, toPublicUser } from '../auth/auth.service.js';
+import {
+  type PublicUser,
+  toPublicUser,
+  withProfile,
+} from '../auth/auth.service.js';
 import { PasswordService } from '../auth/password.service.js';
 import { PrismaService } from '../prisma/prisma.service.js';
 import type {
@@ -19,20 +23,21 @@ export class UsersService {
   ) {}
 
   async getMe(userId: string): Promise<PublicUser> {
-    const user = await this.prisma.user.findUnique({ where: { id: userId } });
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      include: withProfile,
+    });
     if (!user) throw new NotFoundException('User not found');
     return toPublicUser(user);
   }
 
+  /** Account-level shortcut kept for existing clients; ProfilesModule owns the rest. */
   async updateProfile(
     userId: string,
     input: UpdateProfileInput,
   ): Promise<PublicUser> {
-    const user = await this.prisma.user.update({
-      where: { id: userId },
-      data: input,
-    });
-    return toPublicUser(user);
+    await this.prisma.userProfile.update({ where: { userId }, data: input });
+    return this.getMe(userId);
   }
 
   /**
@@ -63,7 +68,11 @@ export class UsersService {
     ]);
   }
 
-  /** Cascades to preferences, tokens, reviews, saves and interactions. */
+  /**
+   * Hard delete (right to erasure). Cascades to profile, preferences, tokens,
+   * reviews, saves, interactions and feedback; recommendation logs keep their
+   * rows with userId set to NULL, so aggregate metrics survive without the person.
+   */
   async deleteMe(userId: string): Promise<void> {
     await this.prisma.$transaction(async (tx) => {
       const reviews = await tx.review.findMany({

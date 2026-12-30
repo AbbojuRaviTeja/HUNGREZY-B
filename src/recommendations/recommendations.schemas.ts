@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { pageQuerySchema } from '../common/pagination.js';
 
 export const feedQuerySchema = z
   .object({
@@ -22,3 +23,26 @@ export const similarQuerySchema = z.object({
   k: z.coerce.number().int().min(1).max(50).default(10),
 });
 export type SimilarQuery = z.infer<typeof similarQuerySchema>;
+
+export const FEEDBACK_TYPES = [
+  'LIKE',
+  'DISLIKE',
+  'NOT_INTERESTED',
+  'ALREADY_VISITED',
+  'TOO_FAR',
+  'TOO_EXPENSIVE',
+] as const;
+
+export const feedbackSchema = z.object({
+  restaurantId: z.uuid(),
+  type: z.enum(FEEDBACK_TYPES),
+  comment: z.string().trim().min(1).max(500).optional(),
+});
+export type FeedbackInput = z.infer<typeof feedbackSchema>;
+
+export const historyQuerySchema = pageQuerySchema;
+export type HistoryQuery = z.infer<typeof historyQuerySchema>;
+export const historyCursorSchema = z.object({
+  t: z.iso.datetime(),
+  id: z.uuid(),
+});

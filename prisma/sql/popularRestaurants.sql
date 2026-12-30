@@ -4,11 +4,11 @@
 --   score = (C * m + sum_of_ratings) / (C + n)
 --
 -- n  = number of ratings (Yelp + HUNGREZY), sum = their total
--- m  = global mean rating over all restaurants
+-- m  = global mean rating over all active restaurants
 -- C  = prior weight: how many "virtual average ratings" each place starts with.
 -- A place with 2 five-star ratings is pulled towards m; a place with 2,000
--- ratings is barely moved. Cost: one pass over Restaurant for m plus the
--- filtered scan; fine for one metro area (~10^4 rows).
+-- ratings is barely moved. cuisines (names) narrows to restaurants serving any
+-- of them; an empty array means no cuisine filter.
 -- @param {Float} $1:priorWeight
 -- @param {Float} $3:lat?
 -- @param {Float} $4:lng?
@@ -21,23 +21,23 @@ WITH stats AS (
     3.5
   ) AS m
   FROM "Restaurant"
+  WHERE "deletedAt" IS NULL
 )
 SELECT
   r.id,
-  r."yelpBusinessId",
-  r.name,
-  r.city,
-  r.categories,
-  r."priceLevel",
-  r.latitude,
-  r.longitude,
   (
     ($1::float8 * s.m) + COALESCE(r."yelpStars", 0) * r."yelpReviewCount" + r."ratingSum"
   ) / ($1::float8 + r."yelpReviewCount" + r."ratingCount") AS score
 FROM "Restaurant" r
 CROSS JOIN stats s
 WHERE r."isOpen"
-  AND (cardinality($2::text[]) = 0 OR r.categories && $2::text[])
+  AND r."deletedAt" IS NULL
+  AND (
+    cardinality($2::text[]) = 0 OR EXISTS (
+      SELECT 1 FROM "RestaurantCuisine" rc JOIN "Cuisine" c ON c.id = rc."cuisineId"
+      WHERE rc."restaurantId" = r.id AND c.name = ANY ($2::text[])
+    )
+  )
   AND (
     $3::float8 IS NULL
     OR ST_DWithin(

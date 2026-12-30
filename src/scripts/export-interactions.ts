@@ -21,6 +21,7 @@ import { parseArgs } from 'node:util';
 import { PrismaClient } from '../generated/prisma/client.js';
 import {
   EXPORTED_TYPES,
+  interactionRowSelect,
   type SkipReason,
   toAppEvent,
 } from './interaction-export.js';
@@ -53,14 +54,7 @@ async function main(): Promise<void> {
         where: { id: { gt: lastId }, type: { in: [...EXPORTED_TYPES] } },
         orderBy: { id: 'asc' },
         take: PAGE_SIZE,
-        select: {
-          id: true,
-          userId: true,
-          type: true,
-          createdAt: true,
-          context: true,
-          restaurant: { select: { yelpBusinessId: true } },
-        },
+        select: interactionRowSelect,
       });
       if (page.length === 0) break;
       for (const row of page) {

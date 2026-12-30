@@ -1,30 +1,52 @@
-import { Injectable, Logger, NotFoundException } from '@nestjs/common';
+import { CACHE_MANAGER, type Cache } from '@nestjs/cache-manager';
+import {
+  BadRequestException,
+  Inject,
+  Injectable,
+  Logger,
+  NotFoundException,
+} from '@nestjs/common';
 import { randomUUID } from 'node:crypto';
+import { type Page, decodeCursor, toPage } from '../common/pagination.js';
+import type {
+  CandidateSource,
+  FeedbackType,
+  RecommendationKind,
+} from '../generated/prisma/client.js';
 import {
   INTERACTION_WEIGHTS,
   InteractionsService,
 } from '../interactions/interactions.service.js';
 import { PreferencesService } from '../preferences/preferences.service.js';
-import { PrismaService } from '../prisma/prisma.service.js';
 import {
   type RestaurantSummary,
+  type SummaryRow,
   toSummary,
-} from '../restaurants/restaurants.service.js';
+} from '../restaurants/restaurant.view.js';
+import { RestaurantsRepository } from '../restaurants/restaurants.repository.js';
 import { haversineMeters } from './geo.js';
 import { MlClient, MlUnavailableError } from './ml.client.js';
 import type { MlContext, MlRecommendResponse } from './ml.contract.js';
 import { PopularityService } from './popularity.service.js';
-import type { FeedQuery } from './recommendations.schemas.js';
+import { RecommendationLogRepository } from './recommendation-log.repository.js';
+import {
+  type FeedQuery,
+  type FeedbackInput,
+  type HistoryQuery,
+  historyCursorSchema,
+} from './recommendations.schemas.js';
 
 export interface RecommendedItem {
+  position: number;
   restaurant: RestaurantSummary;
   score: number;
-  source: 'ml' | 'popularity';
+  /** Candidate generator that produced the item (POPULARITY_FALLBACK = backend fallback). */
+  source: CandidateSource;
   reason?: string;
 }
 
 export interface RecommendationResult {
-  /** Echo this in interaction context so clicks can be tied to this list. */
+  /** Echo this (with each item's position) in interaction events. */
   requestId: string;
   modelVersion: string | null;
   /** True when some or all items came from the popularity fallback. */
@@ -32,24 +54,56 @@ export interface RecommendationResult {
   items: RecommendedItem[];
 }
 
+export interface HistoryEntry {
+  requestId: string;
+  kind: RecommendationKind;
+  createdAt: Date;
+  modelVersion: string | null;
+  fallback: boolean;
+  seedRestaurantId: string | null;
+  items: {
+    position: number;
+    score: number;
+    source: CandidateSource;
+    exposed: boolean;
+    feedback: FeedbackType | null;
+    restaurant: RestaurantSummary;
+  }[];
+}
+
 interface Candidate {
   id: string;
   score: number;
+  source: CandidateSource;
   reason?: string;
 }
 
+type Near = { lat: number; lng: number; radiusMeters: number };
+
 // Ask the model for more than we need: some results get filtered out here
-// (closed, too far, wrong cuisine, already reviewed or dismissed).
+// (closed, deactivated, too far, wrong cuisine, already reviewed or dismissed).
 const OVERFETCH = 3;
+const SIMILAR_CACHE_MS = 10 * 60 * 1000;
+
+const ML_SOURCES: Record<string, CandidateSource> = {
+  content: 'CONTENT',
+  collaborative: 'COLLABORATIVE',
+  matrix_factorization: 'MATRIX_FACTORIZATION',
+  popularity: 'POPULARITY',
+  geographic: 'GEOGRAPHIC',
+  similarity: 'SIMILARITY',
+};
+
+export function toCandidateSource(source: string | undefined): CandidateSource {
+  return (source && ML_SOURCES[source]) || 'UNKNOWN';
+}
 
 /**
- * Where and when the user is asking, for the model: location and radius pull
- * nearby places up (and the radius keeps far ones out), the local hour favours
- * places busy at that time, and diversity varies the list. Undefined when
- * there is nothing to send, which the ML service treats as "no context".
+ * Where and when the user is asking, for the model. Undefined when there is
+ * nothing to send, which the ML service treats as "no context".
  */
 function mlContext(
-  near: { lat: number; lng: number; radiusMeters: number } | undefined,
+  near: Near | undefined,
   query: FeedQuery,
 ): MlContext | undefined {
   const context: MlContext = {
@@ -65,52 +119,55 @@ function mlContext(
 }
 
 /**
- * The pipeline: ML candidates -> business filters -> top-up from popularity.
- * The ML service ranks; this service owns the rules that depend on live data
- * the model doesn't see (opening status, location, what the user just did).
+ * Orchestration only: the ML service ranks, this service applies the business
+ * rules that depend on live data the model doesn't see (opening status,
+ * deactivation, location, what the user just did), tops up from popularity
+ * when needed and logs exactly what was served. No ranking algorithm lives here.
  */
 @Injectable()
 export class RecommendationsService {
   private readonly logger = new Logger(RecommendationsService.name);
 
   constructor(
-    private readonly prisma: PrismaService,
+    private readonly restaurants: RestaurantsRepository,
     private readonly ml: MlClient,
     private readonly popularity: PopularityService,
     private readonly preferences: PreferencesService,
     private readonly interactions: InteractionsService,
+    private readonly log: RecommendationLogRepository,
+    @Inject(CACHE_MANAGER) private readonly cache: Cache,
   ) {}
 
   async feed(userId: string, query: FeedQuery): Promise<RecommendationResult> {
+    const started = performance.now();
     const [prefs, recent, excludedIds] = await Promise.all([
       this.preferences.get(userId),
       this.interactions.recent(userId),
       this.interactions.excludedRestaurantIds(userId),
     ]);
-
     const near = this.resolveLocation(query, prefs);
-    const categories = query.category ? [query.category] : prefs.cuisines;
+    const cuisines = query.category ? [query.category] : prefs.cuisines;
 
     let mlResponse: MlRecommendResponse | null = null;
     try {
-      const excludedYelpIds = await this.yelpIdsOf(excludedIds);
       mlResponse = await this.ml.recommend({
         user_id: userId,
         k: query.k * OVERFETCH,
         profile: {
-          cuisines: query.category ? [query.category] : prefs.cuisines,
+          cuisines,
           price_levels: prefs.priceLevels,
           dietary: prefs.dietary,
           interactions: recent
             .filter((event) => event.restaurant.yelpBusinessId !== null)
             .map((event) => ({
               business_id: event.restaurant.yelpBusinessId as string,
-              type: event.type as Exclude<typeof event.type, 'IMPRESSION'>,
+              type: event.type as
+                'VIEW' | 'CLICK' | 'SAVE' | 'UNSAVE' | 'DISMISS' | 'REVIEW',
               weight: INTERACTION_WEIGHTS[event.type],
-              timestamp: event.createdAt.toISOString(),
+              timestamp: event.occurredAt.toISOString(),
             })),
         },
-        exclude_business_ids: excludedYelpIds,
+        exclude_business_ids: await this.yelpIdsOf(excludedIds),
         context: mlContext(near, query),
       });
     } catch (error) {
@@ -118,66 +175,161 @@ export class RecommendationsService {
       this.logger.warn(`${error.message}; serving popularity fallback`);
     }
 
-    const mlCandidates = mlResponse
-      ? await this.candidatesFromMl(mlResponse)
-      : [];
-    return this.assemble({
+    const result = await this.assemble({
       k: query.k,
-      mlCandidates,
+      mlCandidates: mlResponse ? await this.candidatesFromMl(mlResponse) : [],
       modelVersion: mlResponse?.model_version ?? null,
       excludedIds,
-      categories: query.category ? [query.category] : [],
-      fallbackCategories: categories,
+      cuisines: query.category ? [query.category] : [],
+      fallbackCuisines: cuisines,
       near,
     });
+    await this.log.record({
+      id: result.requestId,
+      userId,
+      kind: 'PERSONALIZED',
+      modelVersion: result.modelVersion,
+      k: query.k,
+      fallback: result.fallback,
+      usedLocation: near !== undefined,
+      radiusKm: near ? near.radiusMeters / 1000 : undefined,
+      hour: query.hour,
+      diversity: query.diversity,
+      cuisine: query.category,
+      latencyMs: Math.round(performance.now() - started),
+      items: this.logItems(result),
+    });
+    return result;
   }
 
+  /** Similar restaurants; userId is set when the caller is signed in. */
   async similar(
     restaurantId: string,
     k: number,
+    userId: string | null = null,
   ): Promise<RecommendationResult> {
-    const restaurant = await this.prisma.restaurant.findUnique({
-      where: { id: restaurantId },
-      select: {
-        id: true,
-        yelpBusinessId: true,
-        categories: true,
-        latitude: true,
-        longitude: true,
-      },
-    });
+    const started = performance.now();
+    const restaurant = await this.restaurants.findById(restaurantId);
     if (!restaurant) throw new NotFoundException('Restaurant not found');
 
     let mlResponse: MlRecommendResponse | null = null;
     if (restaurant.yelpBusinessId) {
-      try {
-        mlResponse = await this.ml.similar(
-          restaurant.yelpBusinessId,
-          k * OVERFETCH,
-        );
-      } catch (error) {
-        if (!(error instanceof MlUnavailableError)) throw error;
-        this.logger.warn(`${error.message}; serving popularity fallback`);
-      }
+      mlResponse = await this.similarFromMl(
+        restaurant.yelpBusinessId,
+        k * OVERFETCH,
+      );
     }
-
-    const mlCandidates = mlResponse
-      ? await this.candidatesFromMl(mlResponse)
-      : [];
-    return this.assemble({
+    const result = await this.assemble({
       k,
-      mlCandidates,
+      mlCandidates: mlResponse ? await this.candidatesFromMl(mlResponse) : [],
       modelVersion: mlResponse?.model_version ?? null,
       excludedIds: [restaurant.id],
-      categories: [],
-      // Fallback for "similar": popular places sharing a category, nearby.
-      fallbackCategories: restaurant.categories,
+      cuisines: [],
+      // Fallback for "similar": popular places sharing a cuisine, nearby.
+      fallbackCuisines: restaurant.cuisines.map((c) => c.cuisine.name),
       near: {
         lat: restaurant.latitude,
         lng: restaurant.longitude,
         radiusMeters: 10_000,
       },
     });
+    await this.log.record({
+      id: result.requestId,
+      userId,
+      kind: 'SIMILAR',
+      modelVersion: result.modelVersion,
+      seedRestaurantId: restaurant.id,
+      k,
+      fallback: result.fallback,
+      usedLocation: false,
+      latencyMs: Math.round(performance.now() - started),
+      items: this.logItems(result),
+    });
+    return result;
+  }
+
+  /** Feedback on one item of one of the user's own lists. Idempotent. */
+  async feedback(userId: string, requestId: string, input: FeedbackInput) {
+    const request = await this.log.findOwnedRequest(requestId, userId);
+    if (!request) throw new NotFoundException('Recommendation not found');
+    if (
+      !request.impressions.some((i) => i.restaurantId === input.restaurantId)
+    ) {
+      throw new BadRequestException(
+        'That restaurant was not in this recommendation list',
+      );
+    }
+    const saved = await this.log.saveFeedback({ requestId, userId, ...input });
+    return {
+      requestId,
+      restaurantId: saved.restaurantId,
+      type: saved.type,
+      comment: saved.comment,
+      updatedAt: saved.updatedAt,
+    };
+  }
+
+  async history(
+    userId: string,
+    query: HistoryQuery,
+  ): Promise<Page<HistoryEntry>> {
+    const cursor = query.cursor
+      ? decodeCursor(query.cursor, historyCursorSchema)
+      : undefined;
+    const rows = await this.log.history(userId, query.limit, cursor);
+    const entries = rows.map((row) => {
+      const feedback = new Map(
+        row.feedback.map((f) => [f.restaurantId, f.type]),
+      );
+      return {
+        requestId: row.id,
+        kind: row.kind,
+        createdAt: row.createdAt,
+        modelVersion: row.modelVersion?.version ?? null,
+        fallback: row.fallback,
+        seedRestaurantId: row.seedRestaurantId,
+        items: row.impressions.map((i) => ({
+          position: i.position,
+          score: i.score,
+          source: i.source,
+          exposed: i.exposedAt !== null,
+          feedback: feedback.get(i.restaurant.id) ?? null,
+          restaurant: toSummary(i.restaurant),
+        })),
+      };
+    });
+    return toPage(entries, query.limit, (last) => ({
+      t: last.createdAt.toISOString(),
+      id: last.requestId,
+    }));
+  }
+
+  /** ML similar lists depend only on the restaurant and model, so they are cached. */
+  private async similarFromMl(
+    yelpId: string,
+    k: number,
+  ): Promise<MlRecommendResponse | null> {
+    const key = `ml:similar:${yelpId}:${k}`;
+    const cached = await this.cache.get<MlRecommendResponse>(key);
+    if (cached) return cached;
+    try {
+      const response = await this.ml.similar(yelpId, k);
+      await this.cache.set(key, response, SIMILAR_CACHE_MS);
+      return response;
+    } catch (error) {
+      if (!(error instanceof MlUnavailableError)) throw error;
+      this.logger.warn(`${error.message}; serving popularity fallback`);
+      return null;
+    }
+  }
+
+  private logItems(result: RecommendationResult) {
+    return result.items.map((item) => ({
+      restaurantId: item.restaurant.id,
+      position: item.position,
+      score: item.score,
+      source: item.source,
+    }));
   }
 
   private resolveLocation(
@@ -187,7 +339,7 @@ export class RecommendationsService {
       homeLongitude: number | null;
       maxDistanceKm: number;
     },
-  ): { lat: number; lng: number; radiusMeters: number } | undefined {
+  ): Near | undefined {
     const radiusMeters = (query.radiusKm ?? prefs.maxDistanceKm) * 1000;
     if (query.lat !== undefined && query.lng !== undefined) {
       return { lat: query.lat, lng: query.lng, radiusMeters };
@@ -203,28 +355,52 @@ export class RecommendationsService {
   }
 
   private async yelpIdsOf(restaurantIds: string[]): Promise<string[]> {
-    if (restaurantIds.length === 0) return [];
-    const rows = await this.prisma.restaurant.findMany({
-      where: { id: { in: restaurantIds }, yelpBusinessId: { not: null } },
-      select: { yelpBusinessId: true },
-    });
-    return rows.map((row) => row.yelpBusinessId as string);
+    const rows = await this.restaurants.findManyOrdered(restaurantIds);
+    return rows.flatMap((row) => row.yelpBusinessId ?? []);
   }
 
   /** Maps Yelp ids back to our ids, keeping the model's order. Unknown ids are dropped. */
   private async candidatesFromMl(
     response: MlRecommendResponse,
   ): Promise<Candidate[]> {
-    const yelpIds = response.items.map((item) => item.business_id);
-    const rows = await this.prisma.restaurant.findMany({
-      where: { yelpBusinessId: { in: yelpIds } },
-      select: { id: true, yelpBusinessId: true },
-    });
-    const idByYelp = new Map(rows.map((row) => [row.yelpBusinessId, row.id]));
+    const ids = await this.restaurants.idsByYelpId(
+      response.items.map((i) => i.business_id),
+    );
     return response.items.flatMap((item) => {
-      const id = idByYelp.get(item.business_id);
-      return id ? [{ id, score: item.score, reason: item.reason }] : [];
+      const id = ids.get(item.business_id);
+      return id
+        ? [
+            {
+              id,
+              score: item.score,
+              source: toCandidateSource(item.source),
+              reason: item.reason,
+            },
+          ]
+        : [];
     });
+  }
+
+  private passes(
+    row: SummaryRow,
+    input: { excluded: Set<string>; cuisines: string[]; near?: Near },
+  ): boolean {
+    if (input.excluded.has(row.id) || !row.isOpen) return false;
+    if (
+      input.cuisines.length > 0 &&
+      !row.cuisines.some((c) => input.cuisines.includes(c.cuisine.name))
+    ) {
+      return false;
+    }
+    return (
+      !input.near ||
+      haversineMeters(
+        input.near.lat,
+        input.near.lng,
+        row.latitude,
+        row.longitude,
+      ) <= input.near.radiusMeters
+    );
   }
 
   private async assemble(input: {
@@ -232,83 +408,68 @@ export class RecommendationsService {
     mlCandidates: Candidate[];
     modelVersion: string | null;
     excludedIds: string[];
-    categories: string[];
-    fallbackCategories: string[];
-    near?: { lat: number; lng: number; radiusMeters: number };
+    cuisines: string[];
+    fallbackCuisines: string[];
+    near?: Near;
   }): Promise<RecommendationResult> {
     const excluded = new Set(input.excludedIds);
-    const rows = await this.prisma.restaurant.findMany({
-      where: {
-        id: { in: input.mlCandidates.map((candidate) => candidate.id) },
-      },
-    });
+    // findManyOrdered also drops deactivated restaurants.
+    const rows = await this.restaurants.findManyOrdered(
+      input.mlCandidates.map((c) => c.id),
+    );
     const byId = new Map(rows.map((row) => [row.id, row]));
-
-    const items: RecommendedItem[] = [];
+    const items: Omit<RecommendedItem, 'position'>[] = [];
     for (const candidate of input.mlCandidates) {
       if (items.length >= input.k) break;
       const row = byId.get(candidate.id);
-      if (!row || excluded.has(row.id) || !row.isOpen) continue;
       if (
-        input.categories.length > 0 &&
-        !input.categories.some((c) => row.categories.includes(c))
-      ) {
+        !row ||
+        !this.passes(row, {
+          excluded,
+          cuisines: input.cuisines,
+          near: input.near,
+        })
+      )
         continue;
-      }
-      if (
-        input.near &&
-        haversineMeters(
-          input.near.lat,
-          input.near.lng,
-          row.latitude,
-          row.longitude,
-        ) > input.near.radiusMeters
-      ) {
-        continue;
-      }
       items.push({
         restaurant: toSummary(row),
         score: candidate.score,
-        source: 'ml',
+        source: candidate.source,
         reason: candidate.reason,
       });
     }
 
-    // Popularity top-up: first within the preferred categories, then (if a
-    // niche cuisine left the list short) across all categories.
+    // Popularity top-up: first within the preferred cuisines, then (if a niche
+    // cuisine left the list short) across all cuisines.
     const passes =
-      input.fallbackCategories.length > 0
-        ? [input.fallbackCategories, []]
-        : [[]];
-    for (const categories of passes) {
+      input.fallbackCuisines.length > 0 ? [input.fallbackCuisines, []] : [[]];
+    for (const cuisines of passes) {
       const missing = input.k - items.length;
       if (missing <= 0) break;
       const top = await this.popularity.top({
-        categories,
+        cuisines,
         near: input.near,
         excludeIds: [...excluded, ...items.map((item) => item.restaurant.id)],
         limit: missing,
       });
-      const fallbackRows = await this.prisma.restaurant.findMany({
-        where: { id: { in: top.map((row) => row.id) } },
-      });
-      const fallbackById = new Map(fallbackRows.map((row) => [row.id, row]));
-      for (const { id, score } of top) {
-        const row = fallbackById.get(id);
-        if (row)
-          items.push({
-            restaurant: toSummary(row),
-            score,
-            source: 'popularity',
-          });
+      const fallbackRows = await this.restaurants.findManyOrdered(
+        top.map((row) => row.id),
+      );
+      const score = new Map(top.map((row) => [row.id, row.score]));
+      for (const row of fallbackRows) {
+        items.push({
+          restaurant: toSummary(row),
+          score: score.get(row.id) ?? 0,
+          source: 'POPULARITY_FALLBACK',
+        });
       }
     }
 
     return {
       requestId: randomUUID(),
       modelVersion: input.modelVersion,
-      fallback: items.some((item) => item.source === 'popularity'),
-      items,
+      fallback: items.some((item) => item.source === 'POPULARITY_FALLBACK'),
+      items: items.map((item, i) => ({ position: i + 1, ...item })),
     };
   }
 }

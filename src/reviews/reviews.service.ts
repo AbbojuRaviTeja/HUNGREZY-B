@@ -8,9 +8,11 @@ import type { AuthUser } from '../common/decorators.js';
 import { type Page, decodeCursor, toPage } from '../common/pagination.js';
 import { Prisma } from '../generated/prisma/client.js';
 import { PrismaService } from '../prisma/prisma.service.js';
+import { RestaurantsService } from '../restaurants/restaurants.service.js';
 import {
   type CreateReviewInput,
   type ListReviewsQuery,
+  type RateInput,
   type UpdateReviewInput,
   reviewCursorSchema,
 } from './reviews.schemas.js';
@@ -32,13 +34,16 @@ const reviewSelect = {
   text: true,
   createdAt: true,
   updatedAt: true,
-  user: { select: { id: true, displayName: true } },
+  user: { select: { id: true, profile: { select: { displayName: true } } } },
 } satisfies Prisma.ReviewSelect;
 
 type ReviewRow = Prisma.ReviewGetPayload<{ select: typeof reviewSelect }>;
 
 function toView({ user, ...review }: ReviewRow): ReviewView {
-  return { ...review, author: user };
+  return {
+    ...review,
+    author: { id: user.id, displayName: user.profile?.displayName ?? '' },
+  };
 }
 
 /**
@@ -50,7 +55,10 @@ function toView({ user, ...review }: ReviewRow): ReviewView {
  */
 @Injectable()
 export class ReviewsService {
-  constructor(private readonly prisma: PrismaService) {}
+  constructor(
+    private readonly prisma: PrismaService,
+    private readonly restaurants: RestaurantsService,
+  ) {}
 
   async create(
     user: AuthUser,
@@ -68,8 +76,9 @@ export class ReviewsService {
           },
           select: reviewSelect,
         });
+        // deletedAt: null makes a deactivated restaurant a 404 (P2025).
         await tx.restaurant.update({
-          where: { id: restaurantId },
+          where: { id: restaurantId, deletedAt: null },
           data: {
             ratingSum: { increment: input.rating },
             ratingCount: { increment: 1 },
@@ -85,6 +94,7 @@ export class ReviewsService {
         });
         return created;
       });
+      await this.restaurants.invalidate(restaurantId);
       return toView(review);
     } catch (error) {
       if (error instanceof Prisma.PrismaClientKnownRequestError) {
@@ -139,12 +149,79 @@ export class ReviewsService {
         select: reviewSelect,
       });
     });
+    await this.restaurants.invalidate(review.restaurantId);
     return toView(review);
+  }
+
+  /**
+   * Submit a star rating without (re)writing the text: creates the user's review
+   * with no text, or changes the rating of the existing one. Aggregate, review
+   * and a RATING interaction (value = stars) change in one transaction.
+   */
+  async rate(
+    user: AuthUser,
+    restaurantId: string,
+    input: RateInput,
+  ): Promise<ReviewView> {
+    try {
+      const review = await this.prisma.$transaction(async (tx) => {
+        const existing = await tx.review.findUnique({
+          where: { userId_restaurantId: { userId: user.id, restaurantId } },
+        });
+        if (!existing) {
+          await tx.review.create({
+            data: { userId: user.id, restaurantId, rating: input.rating },
+          });
+          await tx.restaurant.update({
+            where: { id: restaurantId, deletedAt: null },
+            data: {
+              ratingSum: { increment: input.rating },
+              ratingCount: { increment: 1 },
+            },
+          });
+        } else if (existing.rating !== input.rating) {
+          const changed = await tx.review.updateMany({
+            where: { id: existing.id, rating: existing.rating },
+            data: { rating: input.rating },
+          });
+          if (changed.count !== 1)
+            throw new ConflictException(
+              'Review was modified concurrently; retry',
+            );
+          await tx.restaurant.update({
+            where: { id: restaurantId },
+            data: { ratingSum: { increment: input.rating - existing.rating } },
+          });
+        }
+        await tx.interaction.create({
+          data: {
+            userId: user.id,
+            restaurantId,
+            type: 'RATING',
+            value: input.rating,
+          },
+        });
+        return tx.review.findUniqueOrThrow({
+          where: { userId_restaurantId: { userId: user.id, restaurantId } },
+          select: reviewSelect,
+        });
+      });
+      await this.restaurants.invalidate(restaurantId);
+      return toView(review);
+    } catch (error) {
+      if (
+        error instanceof Prisma.PrismaClientKnownRequestError &&
+        (error.code === 'P2003' || error.code === 'P2025')
+      ) {
+        throw new NotFoundException('Restaurant not found');
+      }
+      throw error;
+    }
   }
 
   /** Owners delete their own reviews; admins can delete any (moderation). */
   async remove(user: AuthUser, reviewId: string): Promise<void> {
-    await this.prisma.$transaction(async (tx) => {
+    const restaurantId = await this.prisma.$transaction(async (tx) => {
       const existing = await tx.review.findUnique({ where: { id: reviewId } });
       if (!existing) throw new NotFoundException('Review not found');
       if (existing.userId !== user.id && user.role !== 'ADMIN') {
@@ -164,7 +241,9 @@ export class ReviewsService {
           ratingCount: { decrement: 1 },
         },
       });
+      return existing.restaurantId;
     });
+    await this.restaurants.invalidate(restaurantId);
   }
 
   listForRestaurant(
@@ -193,6 +272,7 @@ export class ReviewsService {
       where: {
         ...where,
         ...(cursor && {
+          createdAt: { lte: new Date(cursor.t) },
           OR: [
             { createdAt: { lt: new Date(cursor.t) } },
             { createdAt: new Date(cursor.t), id: { gt: cursor.id } },
