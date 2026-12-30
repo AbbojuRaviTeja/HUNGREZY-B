@@ -18,6 +18,15 @@ export const envSchema = z.object({
   REFRESH_TOKEN_TTL_DAYS: z.coerce.number().int().positive().default(30),
   ML_SERVICE_URL: z.url().default('http://localhost:8000'),
   ML_TIMEOUT_MS: z.coerce.number().int().positive().default(800),
+  // Shared secret the ML service checks (its HUNGREZY_SERVICE_TOKEN). Optional
+  // in development; an empty value means "not set".
+  ML_SERVICE_TOKEN: z.preprocess(
+    (value) => (value === '' ? undefined : value),
+    z
+      .string()
+      .min(16, 'ML_SERVICE_TOKEN must be at least 16 characters')
+      .optional(),
+  ),
   CORS_ORIGINS: z
     .string()
     .default('')

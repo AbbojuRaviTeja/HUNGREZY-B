@@ -18,19 +18,23 @@ export class MlUnavailableError extends Error {
  * HTTP client for the FastAPI ML service. Every call has a hard timeout
  * (ML_TIMEOUT_MS): a slow model must not make the feed slow, because the
  * caller falls back to popularity instead. Responses are validated with Zod,
- * since a bug on the other side shouldn't become a 500 here.
+ * since a bug on the other side shouldn't become a 500 here. When
+ * ML_SERVICE_TOKEN is set it is sent as a bearer token; /health stays open.
  */
 @Injectable()
 export class MlClient {
   private readonly logger = new Logger(MlClient.name);
   private readonly baseUrl: string;
   private readonly timeoutMs: number;
+  private readonly authHeaders: Record<string, string>;
 
   constructor(config: ConfigService<Env, true>) {
     this.baseUrl = config
       .get('ML_SERVICE_URL', { infer: true })
       .replace(/\/$/, '');
     this.timeoutMs = config.get('ML_TIMEOUT_MS', { infer: true });
+    const token = config.get('ML_SERVICE_TOKEN', { infer: true });
+    this.authHeaders = token ? { authorization: `Bearer ${token}` } : {};
   }
 
   recommend(request: MlRecommendRequest): Promise<MlRecommendResponse> {
@@ -66,12 +70,13 @@ export class MlClient {
   private async call<S extends z.ZodType>(
     path: string,
     schema: S,
-    init: RequestInit,
+    init: Omit<RequestInit, 'headers'> & { headers?: Record<string, string> },
   ): Promise<z.infer<S>> {
     let response: Response;
     try {
       response = await fetch(`${this.baseUrl}${path}`, {
         ...init,
+        headers: { ...this.authHeaders, ...init.headers },
         signal: AbortSignal.timeout(this.timeoutMs),
       });
     } catch (error) {
